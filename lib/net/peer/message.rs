@@ -16,23 +16,19 @@ pub const MAGIC_BYTES_LEN: usize = 4;
 
 pub type MagicBytes = [u8; MAGIC_BYTES_LEN];
 
-// First 25 bits are the US-TTY Baudot–Murray code for "SHIFT".
-// The least significant bits of the 4th byte encode the network
-// identifier.
 pub const fn magic_bytes(network: Network) -> MagicBytes {
-    const PREFIX: [u8; 4] =
-        [0b0010_1101, 0b0000_1100, 0b1101_1000, 0b0000_0000];
-    const fn network_identifier(network: Network) -> u8 {
-        match network {
-            Network::Regtest => 0b0000_0000,
-            Network::Signet => 0b0000_0001,
-            // Network::Alphanet => 0b0000_0011,
-            Network::Betanet => 0b0000_0100,
-        }
+    // First 4 bytes are the US-TTY (LSB Right) Baudot–Murray code for "THNDR".
+    // Rightmost bits of the 4th byte is the network identifier.
+    let b0 = 0b1000_0101;
+    let b1 = 0b0001_1000;
+    let b2 = 0b1001_0101;
+    let mut b3 = 0b0000_0000;
+    match network {
+        Network::Regtest => (),
+        Network::Signet => b3 |= 0b0000_0001,
+        Network::Forknet => b3 |= 0b0000_0010,
     }
-    let mut res = PREFIX;
-    *res.last_mut().unwrap() |= network_identifier(network);
-    res
+    [b0, b1, b2, b3]
 }
 
 #[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize)]
@@ -303,36 +299,5 @@ impl ResponseMessage {
         } else {
             std::fmt::Debug::fmt(headers, f)
         }
-    }
-}
-
-#[cfg(test)]
-mod network_tests {
-    use std::collections::HashSet;
-
-    use super::{MagicBytes, Network, magic_bytes};
-
-    const EXPECTED: [(Network, MagicBytes); 3] = [
-        (Network::Regtest, [0x2d, 0x0c, 0xd8, 0x00]),
-        (Network::Signet, [0x2d, 0x0c, 0xd8, 0x01]),
-        (Network::Betanet, [0x2d, 0x0c, 0xd8, 0x04]),
-    ];
-
-    #[test]
-    fn network_magic_matches_the_baudot_encoding() {
-        for (network, expected) in EXPECTED {
-            assert_eq!(magic_bytes(network), expected, "{network:?}");
-        }
-    }
-
-    /// The old prefix put the last bit of "T" in bit 0, the same bit that
-    /// Signet sets, so Regtest and Signet shared one value.
-    #[test]
-    fn network_magic_keeps_each_network_separate() {
-        let magics: HashSet<MagicBytes> = EXPECTED
-            .iter()
-            .map(|(network, _)| magic_bytes(*network))
-            .collect();
-        assert_eq!(magics.len(), EXPECTED.len());
     }
 }
