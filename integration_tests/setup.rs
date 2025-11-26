@@ -9,14 +9,14 @@ use bip300301_enforcer_integration_tests::{
     util::AbortOnDrop,
 };
 use bip300301_enforcer_lib::types::SidechainNumber;
-use coinshift::types::{OutPoint, OutputContent, PointedOutput};
-use coinshift_app_rpc_api::RpcClient as _;
 use futures::{TryFutureExt as _, channel::mpsc, future};
 use reserve_port::ReservedPort;
 use thiserror::Error;
+use thunder::types::{OutputContent, PointedOutput};
+use thunder_app_rpc_api::RpcClient as _;
 use tokio::time::sleep;
 
-use crate::util::CoinshiftApp;
+use crate::util::ThunderApp;
 
 #[derive(Debug)]
 pub struct ReservedPorts {
@@ -35,7 +35,7 @@ impl ReservedPorts {
 
 #[derive(Debug)]
 pub struct Init {
-    pub coinshift_app: PathBuf,
+    pub thunder_app: PathBuf,
     pub data_dir_suffix: Option<String>,
 }
 
@@ -49,8 +49,8 @@ pub enum BmmError {
 
 #[derive(Debug, Error)]
 pub enum SetupError {
-    #[error("Failed to create Coinshift dir")]
-    CreateCoinshiftDir(#[source] std::io::Error),
+    #[error("Failed to create thunder dir")]
+    CreateThunderDir(#[source] std::io::Error),
     #[error(transparent)]
     ReservePort(#[from] reserve_port::Error),
     #[error(transparent)]
@@ -81,11 +81,11 @@ pub enum CreateWithdrawalError {
 pub struct PostSetup {
     // MUST occur before temp dirs and reserved ports in order to ensure that processes are dropped
     // before reserved ports are freed and temp dirs are cleared
-    pub _coinshift_app_task: AbortOnDrop<()>,
-    /// RPC client for coinshift_app
+    pub _thunder_app_task: AbortOnDrop<()>,
+    /// RPC client for thunder_app
     pub rpc_client: jsonrpsee::http_client::HttpClient,
     /// Address for receiving deposits
-    pub deposit_address: coinshift::types::Address,
+    pub deposit_address: thunder::types::Address,
     // MUST occur after tasks in order to ensure that tasks are dropped
     // before reserved ports are freed
     pub reserved_ports: ReservedPorts,
@@ -97,12 +97,12 @@ impl PostSetup {
         &self,
         post_setup: &mut EnforcerPostSetup,
     ) -> Result<(), BmmError> {
-        use bip300301_enforcer_integration_tests::mine::{MiningPolicy, mine};
+        use bip300301_enforcer_integration_tests::mine::mine;
         let ((), ()) = future::try_join(
             self.rpc_client.mine(None).map_err(BmmError::from),
             async {
                 sleep(Duration::from_secs(1)).await;
-                mine::<Self>(post_setup, 1, MiningPolicy::VOTE)
+                mine::<Self>(post_setup, 1, Some(true))
                     .await
                     .map_err(BmmError::from)
             },
@@ -135,7 +135,7 @@ impl PostSetup {
 
 impl Sidechain for PostSetup {
     const SIDECHAIN_NUMBER: SidechainNumber =
-        SidechainNumber(coinshift::types::THIS_SIDECHAIN);
+        SidechainNumber(thunder::types::THIS_SIDECHAIN);
 
     type Init = Init;
 
@@ -147,20 +147,20 @@ impl Sidechain for PostSetup {
         res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
     ) -> Result<Self, Self::SetupError> {
         let reserved_ports = ReservedPorts::new()?;
-        let coinshift_dir = if let Some(suffix) = init.data_dir_suffix {
+        let thunder_dir = if let Some(suffix) = init.data_dir_suffix {
             post_setup
                 .directories
                 .base_dir
                 .path()
-                .join(format!("coinshift-{suffix}"))
+                .join(format!("thunder-{suffix}"))
         } else {
-            post_setup.directories.base_dir.path().join("coinshift")
+            post_setup.directories.base_dir.path().join("thunder")
         };
-        std::fs::create_dir(&coinshift_dir)
-            .map_err(Self::SetupError::CreateCoinshiftDir)?;
-        let coinshift_app = CoinshiftApp {
-            path: init.coinshift_app,
-            data_dir: coinshift_dir,
+        std::fs::create_dir(&thunder_dir)
+            .map_err(Self::SetupError::CreateThunderDir)?;
+        let thunder_app = ThunderApp {
+            path: init.thunder_app,
+            data_dir: thunder_dir,
             log_level: Some(tracing::Level::TRACE),
             mainchain_grpc_port: post_setup
                 .reserved_ports
@@ -169,42 +169,25 @@ impl Sidechain for PostSetup {
             net_port: reserved_ports.net.port(),
             rpc_port: reserved_ports.rpc.port(),
         };
-        let coinshift_app_task = coinshift_app
+        let thunder_app_task = thunder_app
             .spawn_command_with_args::<String, String, _, _, _>([], [], {
                 let res_tx = res_tx.clone();
                 move |err| {
                     let _err: Result<(), _> = res_tx.unbounded_send(Err(err));
                 }
             });
-        tracing::debug!("Started Coinshift");
+        tracing::debug!("Started thunder");
         sleep(Duration::from_secs(1)).await;
         let rpc_client = jsonrpsee::http_client::HttpClient::builder()
             .build(format!("http://127.0.0.1:{}", reserved_ports.rpc.port()))?;
         tracing::debug!("Generating mnemonic seed phrase");
-        // Poll the RPC until it accepts connections. The app needs a moment to
-        // connect to the mainchain gRPC and bind its RPC port; on slower hosts
-        // this can take longer than the fixed sleep above.
-        let mnemonic = {
-            let mut attempt = 0u32;
-            loop {
-                match rpc_client.generate_mnemonic().await {
-                    Ok(mnemonic) => break mnemonic,
-                    Err(err) => {
-                        attempt += 1;
-                        if attempt >= 60 {
-                            return Err(err.into());
-                        }
-                        sleep(Duration::from_millis(500)).await;
-                    }
-                }
-            }
-        };
+        let mnemonic = rpc_client.generate_mnemonic().await?;
         tracing::debug!("Setting mnemonic seed phrase");
         let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;
         tracing::debug!("Generating deposit address");
         let deposit_address = rpc_client.get_new_address().await?;
         Ok(Self {
-            _coinshift_app_task: coinshift_app_task,
+            _thunder_app_task: thunder_app_task,
             rpc_client,
             deposit_address,
             reserved_ports,
@@ -230,13 +213,14 @@ impl Sidechain for PostSetup {
     ) -> Result<(), Self::ConfirmDepositError> {
         let is_expected = |utxo: &PointedOutput| {
             utxo.output.address.to_string() == address
-                && match &utxo.output.content {
-                    OutputContent::Value(utxo_value) => *utxo_value == value,
-                    OutputContent::Withdrawal { .. }
-                    | OutputContent::SwapPending { .. } => false,
+                && match utxo.output.content {
+                    OutputContent::Value(utxo_value) => utxo_value == value,
+                    OutputContent::Withdrawal { .. } => false,
                 }
                 && match utxo.outpoint {
-                    OutPoint::Deposit(outpoint) => outpoint.txid == txid,
+                    thunder::types::OutPoint::Deposit(outpoint) => {
+                        outpoint.txid == txid
+                    }
                     _ => false,
                 }
         };
@@ -269,12 +253,12 @@ impl Sidechain for PostSetup {
             .withdraw(
                 receive_address.as_unchecked().clone(),
                 value.to_sat(),
-                fee.to_sat(),
                 0,
+                fee.to_sat(),
             )
             .await?;
         let blocks_to_mine = 'blocks_to_mine: {
-            use coinshift::state::WITHDRAWAL_BUNDLE_FAILURE_GAP;
+            use thunder::state::WITHDRAWAL_BUNDLE_FAILURE_GAP;
             let block_count = self.rpc_client.getblockcount().await?;
             let Some(block_height) = block_count.checked_sub(1) else {
                 break 'blocks_to_mine WITHDRAWAL_BUNDLE_FAILURE_GAP;
@@ -292,7 +276,7 @@ impl Sidechain for PostSetup {
             }
         };
         tracing::debug!(
-            "Mining Coinshift blocks until withdrawal bundle is broadcast"
+            "Mining thunder blocks until withdrawal bundle is broadcast"
         );
         let () = self.bmm(post_setup, blocks_to_mine).await?;
         let pending_withdrawal_bundle =

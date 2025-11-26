@@ -5,13 +5,13 @@ use std::net::SocketAddr;
 use bip300301_enforcer_integration_tests::{
     integration_test::{activate_sidechain, fund_enforcer, propose_sidechain},
     setup::{
-        Mode, Network, PostSetup as EnforcerPostSetup, PreSetup, SetupOpts,
-        Sidechain as _,
+        Mode, Network, PostSetup as EnforcerPostSetup, Sidechain as _,
+        setup as setup_enforcer,
     },
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
-use coinshift_app_rpc_api::RpcClient as _;
 use futures::{FutureExt, StreamExt as _, channel::mpsc, future::BoxFuture};
+use thunder_app_rpc_api::RpcClient as _;
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -21,7 +21,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct CoinshiftNodes {
+struct ThunderNodes {
     /// Sidechain process that will be sending blocks
     sender: PostSetup,
     /// The sidechain instance that will be syncing blocks
@@ -32,33 +32,35 @@ struct CoinshiftNodes {
 async fn setup(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
-) -> anyhow::Result<(EnforcerPostSetup, CoinshiftNodes)> {
-    let pre_setup = PreSetup::new(&bin_paths.others, Network::Regtest)?;
-    let setup_opts: SetupOpts = Default::default();
-    let mut enforcer_post_setup = pre_setup
-        .setup(Mode::Mempool, setup_opts, res_tx.clone())
-        .await?;
+) -> anyhow::Result<(EnforcerPostSetup, ThunderNodes)> {
+    let mut enforcer_post_setup = setup_enforcer(
+        &bin_paths.others,
+        Network::Regtest,
+        Mode::Mempool,
+        res_tx.clone(),
+    )
+    .await?;
     let sidechain_sender = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
+            thunder_app: bin_paths.thunder.clone(),
             data_dir_suffix: Some("sender".to_owned()),
         },
         &enforcer_post_setup,
         res_tx.clone(),
     )
     .await?;
-    tracing::info!("Setup Coinshift send node successfully");
+    tracing::info!("Setup thunder send node successfully");
     let sidechain_syncer = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
+            thunder_app: bin_paths.thunder.clone(),
             data_dir_suffix: Some("syncer".to_owned()),
         },
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup Coinshift sync node successfully");
-    let coinshift_nodes = CoinshiftNodes {
+    tracing::info!("Setup thunder sync node successfully");
+    let thunder_nodes = ThunderNodes {
         sender: sidechain_sender,
         syncer: sidechain_syncer,
     };
@@ -68,21 +70,22 @@ async fn setup(
     let () = activate_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
     tracing::info!("Activated sidechain successfully");
     let () = fund_enforcer::<PostSetup>(&mut enforcer_post_setup).await?;
-    Ok((enforcer_post_setup, coinshift_nodes))
+    Ok((enforcer_post_setup, thunder_nodes))
 }
 
-/// Check that a Coinshift node is connected to the specified peer
+/// Check that a Thunder node is connected to the specified peer
 async fn check_peer_connection(
-    coinshift_setup: &PostSetup,
+    thunder_setup: &PostSetup,
     expected_peer: SocketAddr,
 ) -> anyhow::Result<()> {
-    let peers = coinshift_setup
+    let peers = thunder_setup
         .rpc_client
         .list_peers()
         .await?
         .iter()
         .map(|p| p.address)
         .collect::<Vec<_>>();
+
     if peers.contains(&expected_peer) {
         Ok(())
     } else {
@@ -96,46 +99,46 @@ async fn initial_block_download_task(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let (mut enforcer_post_setup, coinshift_nodes) =
+    let (mut enforcer_post_setup, thunder_nodes) =
         setup(bin_paths, res_tx).await?;
     const BMM_BLOCKS: u32 = 16;
     tracing::info!(blocks = %BMM_BLOCKS, "Attempting BMM");
-    coinshift_nodes
+    thunder_nodes
         .sender
         .bmm(&mut enforcer_post_setup, BMM_BLOCKS)
         .await?;
     // Check that sender has all blocks, and syncer has 0
     {
         let sender_blocks =
-            coinshift_nodes.sender.rpc_client.getblockcount().await?;
+            thunder_nodes.sender.rpc_client.getblockcount().await?;
         anyhow::ensure!(sender_blocks == BMM_BLOCKS);
         let syncer_blocks =
-            coinshift_nodes.syncer.rpc_client.getblockcount().await?;
+            thunder_nodes.syncer.rpc_client.getblockcount().await?;
         anyhow::ensure!(syncer_blocks == 0);
     }
     tracing::info!("Attempting sync");
     tracing::debug!(
-        sender_addr = %coinshift_nodes.sender.net_addr(),
-        syncer_addr = %coinshift_nodes.syncer.net_addr(),
+        sender_addr = %thunder_nodes.sender.net_addr(),
+        syncer_addr = %thunder_nodes.syncer.net_addr(),
         "Connecting syncer to sender");
-    let () = coinshift_nodes
+    let () = thunder_nodes
         .syncer
         .rpc_client
-        .connect_peer(coinshift_nodes.sender.net_addr().into())
+        .connect_peer(thunder_nodes.sender.net_addr().into())
         .await?;
     // Wait for connection to be established
     sleep(std::time::Duration::from_secs(1)).await;
     tracing::debug!("Checking peer connections");
     // Check peer connections
     let () = check_peer_connection(
-        &coinshift_nodes.syncer,
-        coinshift_nodes.sender.net_addr().into(),
+        &thunder_nodes.syncer,
+        thunder_nodes.sender.net_addr().into(),
     )
     .await?;
     tracing::debug!("Syncer has connection to sender");
     let () = check_peer_connection(
-        &coinshift_nodes.sender,
-        coinshift_nodes.syncer.net_addr().into(),
+        &thunder_nodes.sender,
+        thunder_nodes.syncer.net_addr().into(),
     )
     .await?;
     tracing::debug!("Sender has connection to syncer");
@@ -143,22 +146,22 @@ async fn initial_block_download_task(
     sleep(std::time::Duration::from_secs(10)).await;
     // Check peer connections
     let () = check_peer_connection(
-        &coinshift_nodes.syncer,
-        coinshift_nodes.sender.net_addr().into(),
+        &thunder_nodes.syncer,
+        thunder_nodes.sender.net_addr().into(),
     )
     .await?;
     tracing::debug!("Syncer still has connection to sender");
     // Check that sender and syncer have all blocks
     {
         let sender_blocks =
-            coinshift_nodes.sender.rpc_client.getblockcount().await?;
+            thunder_nodes.sender.rpc_client.getblockcount().await?;
         anyhow::ensure!(sender_blocks == BMM_BLOCKS);
         let syncer_blocks =
-            coinshift_nodes.syncer.rpc_client.getblockcount().await?;
+            thunder_nodes.syncer.rpc_client.getblockcount().await?;
         anyhow::ensure!(syncer_blocks == BMM_BLOCKS);
     }
-    drop(coinshift_nodes.syncer);
-    drop(coinshift_nodes.sender);
+    drop(thunder_nodes.syncer);
+    drop(thunder_nodes.sender);
     tracing::info!(
         "Removing {}",
         enforcer_post_setup.directories.base_dir.path().display()
