@@ -79,20 +79,6 @@ ignore = [
     # https://github.com/aws/aws-lc-rs/issues/722
     { id = "RUSTSEC-2024-0436", reason = "Temporary ignore until aws-lc-rs and rustls-webpki get updated"},
     { id = "RUSTSEC-2025-0141", reason = "Temporary ignore until heed migrates to wincode"},
-    # quick-xml is reachable only from the eframe GUI stack, in two copies that
-    # are both pinned out of reach: 0.30 via zbus_xml (^0.30) -> atspi ->
-    # accesskit, and 0.38 via wayland-scanner (^0.38.3) -> winit. Neither can be
-    # bumped without a major egui/eframe upgrade.
-    { id = "RUSTSEC-2026-0194", reason = "Temporary ignore until eframe pulls accesskit/winit with a patched quick-xml"},
-    { id = "RUSTSEC-2026-0195", reason = "Temporary ignore until eframe pulls accesskit/winit with a patched quick-xml"},
-    # ttf-parser (via owned_ttf_parser -> egui) is unmaintained
-    { id = "RUSTSEC-2026-0192", reason = "Temporary ignore until egui migrates off owned_ttf_parser"},
-    # webbrowser (via egui-winit) allows argument injection through the Unix
-    # BROWSER env var. Only reachable from the GUI's "open link" path.
-    { id = "RUSTSEC-2026-0257", reason = "Temporary ignore until egui-winit updates webbrowser"},
-    # bitmaps (via imbl -> cusf-enforcer-mempool) is unmaintained
-    { id = "RUSTSEC-2025-0167", reason = "Temporary ignore until imbl drops bitmaps"},
-    { id = "RUSTSEC-2026-0247", reason = "Temporary ignore until imbl drops bitmaps"},
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
@@ -133,19 +119,17 @@ exceptions = [
     { allow = ["CDLA-Permissive-2.0"], name = "webpki-root-certs", version = "0.26.11" },
     { allow = ["CDLA-Permissive-2.0"], name = "webpki-root-certs", version = "1.0.5" },
     { allow = ["CDLA-Permissive-2.0"], name = "webpki-roots", version = "1.0.5" },
-    { allow = ["LicenseRef-UFL-1.0", "OFL-1.1", "Ubuntu-font-1.0"], name = "epaint_default_fonts", version = "0.31.1" },
+    { allow = ["LicenseRef-UFL-1.0", "OFL-1.1", "Ubuntu-font-1.0"], name = "epaint_default_fonts", version = "0.31.0" },
     { allow = ["MPL-2.0"], name = "bitmaps", version = "3.2.1" },
-    { allow = ["MPL-2.0"], name = "imbl", version = "7.0.0" },
+    { allow = ["MPL-2.0"], name = "imbl", version = "3.0.0" },
     { allow = ["MPL-2.0"], name = "imbl-sized-chunks", version = "0.1.3" },
     { allow = ["MPL-2.0"], name = "option-ext", version = "0.2.0" },
     { allow = ["MPL-2.0"], name = "webpki-roots", version = "0.25.4" },
     { allow = ["Zlib"], crate = "foldhash" },
-    { allow = ["Zlib"], name = "slotmap", version = "1.1.1" },
-    { allow = ["Zlib"], name = "typewit", version = "1.15.2" },
+    { allow = ["Zlib"], name = "slotmap", version = "1.0.7" },
+    { allow = ["Zlib"], name = "typewit", version = "1.11.0" },
     { allow = ["Zlib"], name = "typewit_proc_macros", version = "1.8.1" },
-    { allow = ["Zlib"], name = "zlib-rs", version = "0.5.5" },
 ]
-
 
 # Some crates don't have (easily) machine readable licensing information,
 # adding a clarification entry for it allows you to manually specify the
@@ -297,7 +281,6 @@ allow-git = [
     "https://github.com/LayerTwo-Labs/cusf-enforcer-mempool.git",
     "https://github.com/mit-dci/rustreexo.git",
     "https://github.com/torkelrogstad/tokio-tracing.git?branch=log-rotation-size",
-    "https://github.com/ZcashFoundation/frost.git?rev=0966bd1529aa062ad3b621af99e277f976b1c0f0",
 ]
 
 [sources.allow-org]
