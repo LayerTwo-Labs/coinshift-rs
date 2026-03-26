@@ -7,6 +7,7 @@ use bip300301_enforcer_integration_tests::util::{
     AbortOnDrop, BinPaths as EnforcerBinPaths, VarError, get_env_var,
     spawn_command_with_args,
 };
+use thunder::types::Network;
 
 #[derive(Clone, Debug)]
 pub struct BinPaths {
@@ -34,6 +35,7 @@ pub struct CoinshiftApp {
     pub mainchain_grpc_port: u16,
     /// Port to use for P2P networking
     pub net_port: u16,
+    pub network: Network,
     /// Port to use for the RPC server
     pub rpc_port: u16,
 }
@@ -60,6 +62,7 @@ impl CoinshiftApp {
             format!("http://127.0.0.1:{}", self.mainchain_grpc_port),
             "--net-addr".to_owned(),
             format!("127.0.0.1:{}", self.net_port),
+            format!("--network={}", self.network),
             "--rpc-addr".to_owned(),
             format!("127.0.0.1:{}", self.rpc_port),
         ];
