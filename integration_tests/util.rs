@@ -1,34 +1,29 @@
 use std::{
     ffi::{OsStr, OsString},
     path::PathBuf,
+    sync::OnceLock,
 };
 
 use bip300301_enforcer_integration_tests::util::{
-    AbortOnDrop, BinPaths as EnforcerBinPaths, VarError, get_env_var,
+    AbortOnDrop, BinPaths as EnforcerBinPaths, OnceLockExt as _, VarError,
     spawn_command_with_args,
 };
 use thunder::types::Network;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BinPaths {
-    pub coinshift_app: PathBuf,
+    thunder: OnceLock<PathBuf>,
     pub others: EnforcerBinPaths,
 }
 
 impl BinPaths {
-    /// Read from environment variables
-    pub fn from_env() -> Result<Self, VarError> {
-        // The enforcer's `BinPaths` reads each binary path from the environment
-        // lazily (on first access), so we only need to resolve our own binary.
-        Ok(Self {
-            coinshift_app: get_env_var::<_, PathBuf>("COINSHIFT_APP")?,
-            others: EnforcerBinPaths::new(),
-        })
+    pub fn thunder(&self) -> Result<&PathBuf, VarError> {
+        self.thunder.get_or_try_init_from_env("THUNDER_APP")
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct CoinshiftApp {
+pub struct ThunderApp {
     pub path: PathBuf,
     pub data_dir: PathBuf,
     pub log_level: Option<tracing::Level>,
@@ -40,7 +35,7 @@ pub struct CoinshiftApp {
     pub rpc_port: u16,
 }
 
-impl CoinshiftApp {
+impl ThunderApp {
     pub fn spawn_command_with_args<Env, Arg, Envs, Args, F>(
         &self,
         envs: Envs,
