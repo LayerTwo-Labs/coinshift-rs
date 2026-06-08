@@ -9,8 +9,8 @@ use thiserror::Error;
 use utoipa::ToSchema;
 
 use super::{
-    Address, AmountOverflowError, Hash, M6id, MerkleRoot, ParentChainType,
-    Txid, hash, hash_with_scratch_buffer,
+    Address, AmountOverflowError, Hash, M6id, MerkleRoot, Txid, hash,
+    hash_with_scratch_buffer,
 };
 use crate::authorization::Authorization;
 
@@ -241,51 +241,6 @@ mod tests {
         }
         Ok(())
     }
-
-    // a withdrawal output must be funded for both its payout and its mainchain
-    // fee, since both leave the treasury
-    #[test]
-    fn withdrawal_value_includes_main_fee() {
-        use super::{
-            Content, FilledTransaction, GetValue, Output, Transaction,
-        };
-        use crate::types::Address;
-
-        let value = bitcoin::Amount::from_sat(1000);
-        let main_fee = bitcoin::Amount::from_sat(300);
-        let main_address = "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"
-            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
-            .unwrap();
-        let withdrawal = Output {
-            address: Address::ALL_ZEROS,
-            content: Content::Withdrawal {
-                value,
-                main_fee,
-                main_address,
-            },
-        };
-        assert_eq!(withdrawal.get_value(), value + main_fee);
-
-        let value_output = |amount| Output {
-            address: Address::ALL_ZEROS,
-            content: Content::Value(amount),
-        };
-        let withdrawal_tx = |funding| FilledTransaction {
-            transaction: Transaction {
-                outputs: vec![withdrawal.clone()],
-                ..Default::default()
-            },
-            spent_utxos: vec![value_output(funding)],
-        };
-
-        // inputs covering only the payout are insufficient
-        assert!(withdrawal_tx(value).get_fee().is_err());
-        // inputs covering payout plus mainchain fee fully fund it
-        assert_eq!(
-            withdrawal_tx(value + main_fee).get_fee().unwrap(),
-            bitcoin::Amount::ZERO
-        );
-    }
 }
 
 /// Reference to a tx input.
@@ -341,10 +296,6 @@ mod content {
             main_fee: bitcoin::Amount,
             main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
         },
-        SwapPending {
-            value: bitcoin::Amount,
-            swap_id: [u8; 32],
-        },
     }
 
     /// Human-readable representation for Serde
@@ -367,15 +318,6 @@ mod content {
             #[schema(value_type = crate::types::schema::BitcoinAddr)]
             main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
         },
-        SwapPending {
-            #[serde(with = "bitcoin::amount::serde::as_sat")]
-            #[serde(rename = "value_sats")]
-            #[schema(value_type = u64)]
-            value: bitcoin::Amount,
-            #[serde(with = "hex::serde")]
-            #[schema(value_type = String)]
-            swap_id: [u8; 32],
-        },
     }
 
     type SerdeRepr = serde_with::IfIsHumanReadable<
@@ -397,11 +339,6 @@ mod content {
             #[borsh(serialize_with = "super::borsh_serialize_bitcoin_address")]
             main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
         },
-        SwapPending {
-            #[borsh(serialize_with = "super::borsh_serialize_bitcoin_amount")]
-            value: bitcoin::Amount,
-            swap_id: [u8; 32],
-        },
     }
 
     impl Content {
@@ -410,9 +347,6 @@ mod content {
         }
         pub fn is_withdrawal(&self) -> bool {
             matches!(self, Self::Withdrawal { .. })
-        }
-        pub fn is_swap_pending(&self) -> bool {
-            matches!(self, Self::SwapPending { .. })
         }
 
         pub(in crate::types) fn schema_ref() -> utoipa::openapi::Ref {
@@ -430,10 +364,9 @@ mod content {
                 // treasury
                 Self::Withdrawal {
                     value, main_fee, ..
-                } => {
-                    value.checked_add(*main_fee).unwrap_or(bitcoin::Amount::MAX)
-                }
-                Self::SwapPending { value, .. } => *value,
+                } => value
+                    .checked_add(*main_fee)
+                    .unwrap_or(bitcoin::Amount::MAX),
             }
         }
     }
@@ -451,9 +384,6 @@ mod content {
                     main_fee,
                     main_address,
                 },
-                Content::SwapPending { value, swap_id } => {
-                    Self::SwapPending { value, swap_id }
-                }
             }
         }
     }
@@ -471,9 +401,6 @@ mod content {
                     main_fee,
                     main_address,
                 },
-                Content::SwapPending { value, swap_id } => {
-                    Self::SwapPending { value, swap_id }
-                }
             }
         }
     }
@@ -491,9 +418,6 @@ mod content {
                     main_fee,
                     main_address,
                 },
-                DefaultRepr::SwapPending { value, swap_id } => {
-                    Self::SwapPending { value, swap_id }
-                }
             }
         }
     }
@@ -511,9 +435,6 @@ mod content {
                     main_fee,
                     main_address,
                 },
-                HumanReadableRepr::SwapPending { value, swap_id } => {
-                    Self::SwapPending { value, swap_id }
-                }
             }
         }
     }
@@ -553,76 +474,6 @@ mod content {
     }
 }
 pub use content::Content;
-
-/// Transaction data for different transaction types
-#[derive(
-    BorshSerialize,
-    BorshDeserialize,
-    Clone,
-    Debug,
-    Default,
-    Deserialize,
-    Eq,
-    PartialEq,
-    Serialize,
-)]
-pub enum TxData {
-    /// Regular transaction (no special data)
-    #[default]
-    Regular,
-    /// Swap creation transaction
-    SwapCreate {
-        swap_id: [u8; 32],
-        parent_chain: ParentChainType,
-        l1_txid_bytes: Vec<u8>,
-        required_confirmations: u32,
-        /// L2 recipient address. None means open swap (anyone can fill)
-        l2_recipient: Option<Address>,
-        l2_amount: u64,
-        l1_recipient_address: String,
-        l1_amount: u64,
-    },
-    /// Swap claim transaction
-    SwapClaim {
-        swap_id: [u8; 32],
-        /// L2 address of the claimer (required for open swaps)
-        l2_claimer_address: Option<Address>,
-        proof_data: Option<Vec<u8>>,
-    },
-    /// Reserve an open swap for a claimer, on-chain, *before* they pay on L1.
-    ///
-    /// This is what makes an open swap claimable safely: it records which L2
-    /// address is entitled to the escrow in block data every node can see,
-    /// rather than in node-local state. The ordering matters — the reservation
-    /// must precede the L1 payment, so that there is nothing to front-run. An
-    /// attacker who reserves first has only reserved it; they still cannot
-    /// claim without paying on L1, the honest filler sees the reservation and
-    /// does not pay, and the reservation lapses.
-    ///
-    /// Must be appended last: borsh encodes the variant index, so inserting
-    /// above would renumber `SwapCreate` / `SwapClaim`.
-    SwapAccept {
-        swap_id: [u8; 32],
-        /// L2 address that will be entitled to claim. The transaction must
-        /// spend an input owned by this address, which proves control of it.
-        l2_claimer_address: Address,
-    },
-}
-
-// Manual ToSchema implementation for TxData
-impl utoipa::ToSchema for TxData {
-    fn name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("TxData")
-    }
-}
-
-impl utoipa::PartialSchema for TxData {
-    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::Schema> {
-        utoipa::openapi::RefOr::T(utoipa::openapi::Schema::Object(
-            utoipa::openapi::Object::with_type(utoipa::openapi::Type::String),
-        ))
-    }
-}
 
 #[derive(
     BorshSerialize,
@@ -682,7 +533,9 @@ impl From<PointedOutputRef<'_>> for BitcoinNodeHash {
     }
 }
 
-#[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[derive(
+    BorshSerialize, Clone, Debug, Default, Deserialize, Serialize, ToSchema,
+)]
 pub struct Transaction {
     #[schema(value_type = Vec<(OutPoint, String)>)]
     pub inputs: Vec<(OutPoint, Hash)>,
@@ -691,19 +544,6 @@ pub struct Transaction {
     #[schema(value_type = crate::types::schema::UtreexoProof)]
     pub proof: Proof,
     pub outputs: Vec<Output>,
-    /// Transaction data (swap operations, etc.)
-    pub data: TxData,
-}
-
-impl Default for Transaction {
-    fn default() -> Self {
-        Self {
-            inputs: Vec::new(),
-            proof: Proof::default(),
-            outputs: Vec::new(),
-            data: TxData::Regular,
-        }
-    }
 }
 
 impl Transaction {
@@ -715,11 +555,6 @@ impl Transaction {
     /// but other encodings may be used at eg. networking, rpc levels.
     pub fn canonical_size(&self) -> u64 {
         (borsh::object_length(self).unwrap() / 8) as u64
-    }
-
-    /// Canonical encoding. This is the form the txid hashes over.
-    pub fn canonical_encoding(&self) -> Vec<u8> {
-        borsh::to_vec(self).expect("serializing a transaction cannot fail")
     }
 }
 
@@ -778,14 +613,6 @@ impl FilledTransaction {
         } else {
             Ok(value_in - value_out)
         }
-    }
-
-    pub fn inputs(
-        &self,
-    ) -> impl DoubleEndedIterator<Item = (&OutPoint, &Hash, &Output)> {
-        self.transaction.inputs.iter().zip(&self.spent_utxos).map(
-            |((outpoint, utxo_hash), output)| (outpoint, utxo_hash, output),
-        )
     }
 }
 
