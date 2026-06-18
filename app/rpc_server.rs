@@ -1,21 +1,17 @@
 use std::net::SocketAddr;
 
 use bitcoin::Amount;
-use coinshift::{
-    net::Peer,
-    state,
-    types::{
-        Address, MainchainSyncProgress, ParentChainType, PointedOutput, Swap,
-        SwapId, SwapState, SwapTxId, Txid, WithdrawalBundle,
-    },
-    wallet::{Balance, TransferDests},
-};
-use coinshift_app_rpc_api::{GetBlockTemplateResponse, RpcServer};
 use jsonrpsee::{
     core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
     server::Server,
     types::ErrorObject,
 };
+use thunder::{
+    net::Peer,
+    types::{Address, PointedOutput, Txid, WithdrawalBundle},
+    wallet::Balance,
+};
+use thunder_app_rpc_api::{GetTransactionResponse, RpcServer};
 use tower_http::{
     cors::CorsLayer,
     request_id::{
@@ -28,36 +24,6 @@ use crate::app::App;
 
 pub struct RpcServerImpl {
     app: App,
-}
-
-impl RpcServerImpl {
-    /// Resolve creator address for a swap: only the creator may cancel/delete. Returns Ok(Some(addr)) if we own the swap, Err if not allowed.
-    fn resolve_swap_creator(
-        &self,
-        swap_id: &SwapId,
-    ) -> Result<Option<Address>, state::Error> {
-        let rotxn = self.app.node.env().read_txn().map_err(|e| {
-            state::Error::InvalidTransaction(format!("read txn: {}", e))
-        })?;
-        let swap = self
-            .app
-            .node
-            .state()
-            .get_swap(&rotxn, swap_id)?
-            .ok_or(state::Error::SwapNotFound { swap_id: *swap_id })?;
-        let creator = match &swap.l2_creator_address {
-            Some(addr) => *addr,
-            None => return Err(state::Error::SwapNotCreator),
-        };
-        let our_addresses = self.app.wallet.get_addresses().map_err(|e| {
-            state::Error::InvalidTransaction(format!("wallet: {}", e))
-        })?;
-        if our_addresses.iter().any(|a| a == &creator) {
-            Ok(Some(creator))
-        } else {
-            Err(state::Error::SwapNotCreator)
-        }
-    }
 }
 
 fn custom_err_msg(err_msg: impl Into<String>) -> ErrorObject<'static> {
@@ -96,25 +62,6 @@ impl RpcServer for RpcServerImpl {
         .unwrap()
     }
 
-    async fn connect_block(
-        &self,
-        block: coinshift::types::Block,
-        main_block_hash: bitcoin::BlockHash,
-    ) -> RpcResult<bool> {
-        self.app
-            .local_pool
-            .spawn_pinned({
-                let app = self.app.clone();
-                move || async move {
-                    app.connect_block(block, main_block_hash)
-                        .await
-                        .map_err(custom_err)
-                }
-            })
-            .await
-            .unwrap()
-    }
-
     async fn connect_peer(&self, addr: SocketAddr) -> RpcResult<()> {
         self.app.node.connect_peer(addr).map_err(custom_err)
     }
@@ -144,8 +91,8 @@ impl RpcServer for RpcServerImpl {
 
     async fn get_block(
         &self,
-        block_hash: coinshift::types::BlockHash,
-    ) -> RpcResult<Option<coinshift::types::Block>> {
+        block_hash: thunder::types::BlockHash,
+    ) -> RpcResult<Option<thunder::types::Block>> {
         let Some(header) = self
             .app
             .node
@@ -155,82 +102,13 @@ impl RpcServer for RpcServerImpl {
             return Ok(None);
         };
         let body = self.app.node.get_body(block_hash).map_err(custom_err)?;
-        let block = coinshift::types::Block { header, body };
+        let block = thunder::types::Block { header, body };
         Ok(Some(block))
-    }
-
-    async fn get_block_hash(
-        &self,
-        height: u32,
-    ) -> RpcResult<Option<coinshift::types::BlockHash>> {
-        self.app.node.try_get_block_hash(height).map_err(custom_err)
-    }
-
-    async fn get_block_index(
-        &self,
-        block_hash: coinshift::types::BlockHash,
-    ) -> RpcResult<coinshift::types::BlockIndex> {
-        let body = self.app.node.get_body(block_hash).map_err(custom_err)?;
-        let txs = body
-            .transactions
-            .iter()
-            .map(|tx| coinshift::types::BlockIndexTx {
-                txid: tx.txid(),
-                size: tx.canonical_size(),
-                raw: hex::encode(tx.canonical_encoding()),
-            })
-            .collect();
-        let events = self
-            .app
-            .node
-            .get_block_index_events(block_hash)
-            .map_err(custom_err)?;
-        Ok(coinshift::types::BlockIndex {
-            txs,
-            deposits: events
-                .deposits
-                .into_iter()
-                .map(|(outpoint, output)| coinshift::types::BlockIndexDeposit {
-                    outpoint,
-                    output,
-                })
-                .collect(),
-            bundle_spends: events
-                .bundle_spends
-                .into_iter()
-                .map(|(outpoint, m6id)| coinshift::types::BlockIndexSpend {
-                    outpoint,
-                    m6id,
-                })
-                .collect(),
-        })
-    }
-
-    async fn get_block_template(&self) -> RpcResult<GetBlockTemplateResponse> {
-        let template = self
-            .app
-            .local_pool
-            .spawn_pinned({
-                let app = self.app.clone();
-                move || async move {
-                    app.get_block_template().await.map_err(custom_err)
-                }
-            })
-            .await
-            .unwrap()?;
-        Ok(GetBlockTemplateResponse {
-            critical_hash: template.header.hash(),
-            block: coinshift::types::Block {
-                header: template.header,
-                body: template.body,
-            },
-            fees_sats: template.fees.to_sat(),
-        })
     }
 
     async fn get_best_sidechain_block_hash(
         &self,
-    ) -> RpcResult<Option<coinshift::types::BlockHash>> {
+    ) -> RpcResult<Option<thunder::types::BlockHash>> {
         self.app.node.try_get_tip().map_err(custom_err)
     }
 
@@ -253,7 +131,7 @@ impl RpcServer for RpcServerImpl {
 
     async fn get_bmm_inclusions(
         &self,
-        block_hash: coinshift::types::BlockHash,
+        block_hash: thunder::types::BlockHash,
     ) -> RpcResult<Vec<bitcoin::BlockHash>> {
         self.app
             .node
@@ -263,6 +141,19 @@ impl RpcServer for RpcServerImpl {
 
     async fn get_new_address(&self) -> RpcResult<Address> {
         self.app.wallet.get_new_address().map_err(custom_err)
+    }
+
+    async fn get_transaction(
+        &self,
+        txid: Txid,
+    ) -> RpcResult<Option<GetTransactionResponse>> {
+        let res = self
+            .app
+            .node
+            .try_get_transaction(txid)
+            .map_err(custom_err)?
+            .map(|(tx, block_hash)| GetTransactionResponse { tx, block_hash });
+        Ok(res)
     }
 
     async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>> {
@@ -298,25 +189,6 @@ impl RpcServer for RpcServerImpl {
         Ok(height)
     }
 
-    async fn list_mempool(
-        &self,
-    ) -> RpcResult<Vec<coinshift::types::MempoolTx>> {
-        let txs = self.app.node.get_all_transactions().map_err(custom_err)?;
-        let res = txs
-            .into_iter()
-            .map(|authorized| {
-                let tx = authorized.transaction;
-                coinshift::types::MempoolTx {
-                    txid: tx.txid(),
-                    size: tx.canonical_size(),
-                    raw: hex::encode(tx.canonical_encoding()),
-                    tx,
-                }
-            })
-            .collect();
-        Ok(res)
-    }
-
     async fn list_peers(&self) -> RpcResult<Vec<Peer>> {
         let peers = self.app.node.get_active_peers();
         Ok(peers)
@@ -329,12 +201,6 @@ impl RpcServer for RpcServerImpl {
             .map(|(outpoint, output)| PointedOutput { outpoint, output })
             .collect();
         Ok(res)
-    }
-
-    async fn mainchain_sync_progress(
-        &self,
-    ) -> RpcResult<MainchainSyncProgress> {
-        Ok(self.app.node.mainchain_sync_progress())
     }
 
     async fn mine(&self, fee: Option<u64>) -> RpcResult<()> {
@@ -359,18 +225,8 @@ impl RpcServer for RpcServerImpl {
     }
 
     async fn openapi_schema(&self) -> RpcResult<utoipa::openapi::OpenApi> {
-        let res = <coinshift_app_rpc_api::RpcDoc as utoipa::OpenApi>::openapi();
+        let res = <thunder_app_rpc_api::RpcDoc as utoipa::OpenApi>::openapi();
         Ok(res)
-    }
-
-    async fn invalidate_block(
-        &self,
-        block_hash: coinshift::types::BlockHash,
-    ) -> RpcResult<()> {
-        self.app
-            .node
-            .invalidate_block(block_hash)
-            .map_err(custom_err)
     }
 
     async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()> {
@@ -414,36 +270,6 @@ impl RpcServer for RpcServerImpl {
                 dest,
                 Amount::from_sat(value_sats),
                 Amount::from_sat(fee_sats),
-                |outpoint| self.app.is_output_locked_to_swap(outpoint),
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn transfer_many(
-        &self,
-        dests: TransferDests,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let dests = dests
-            .0
-            .into_iter()
-            .map(|(address, value_sats)| {
-                (address, Amount::from_sat(value_sats))
-            })
-            .collect();
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let tx = self
-            .app
-            .wallet
-            .create_transaction_many(
-                &accumulator,
-                &dests,
-                Amount::from_sat(fee_sats),
-                |outpoint| self.app.is_output_locked_to_swap(outpoint),
             )
             .map_err(custom_err)?;
         let txid = tx.txid();
@@ -469,360 +295,11 @@ impl RpcServer for RpcServerImpl {
                 Amount::from_sat(amount_sats),
                 Amount::from_sat(mainchain_fee_sats),
                 Amount::from_sat(fee_sats),
-                |outpoint| self.app.is_output_locked_to_swap(outpoint),
             )
             .map_err(custom_err)?;
         let txid = tx.txid();
         self.app.sign_and_send(tx).map_err(custom_err)?;
         Ok(txid)
-    }
-
-    async fn create_swap(
-        &self,
-        parent_chain: ParentChainType,
-        l1_recipient_address: String,
-        l1_amount_sats: u64,
-        l2_recipient: Option<Address>, // Optional - None = open swap
-        l2_amount_sats: u64,
-        required_confirmations: Option<u32>,
-        fee_sats: u64,
-    ) -> RpcResult<(SwapId, Txid)> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-
-        // Create a closure that checks if an outpoint is locked to a swap
-        // We create a new read transaction each time to avoid lifetime issues
-        // This ensures we always read the latest state
-        let node = &self.app.node;
-        let is_locked = |outpoint: &coinshift::types::OutPoint| -> bool {
-            let rotxn = match node.env().read_txn() {
-                Ok(txn) => txn,
-                Err(_) => {
-                    tracing::warn!(
-                        "Failed to create read transaction for locked output check"
-                    );
-                    return false;
-                }
-            };
-            let state = node.state();
-            match state.is_output_locked_to_swap(&rotxn, outpoint) {
-                Ok(Some(_)) => {
-                    tracing::debug!(outpoint = ?outpoint, "Output is locked to a swap");
-                    true
-                }
-                Ok(None) => false,
-                Err(err) => {
-                    tracing::warn!(outpoint = ?outpoint, error = %err, "Error checking if output is locked");
-                    false
-                }
-            }
-        };
-
-        let (tx, swap_id) = self
-            .app
-            .wallet
-            .create_swap_create_tx(
-                &accumulator,
-                parent_chain,
-                l1_recipient_address,
-                Amount::from_sat(l1_amount_sats),
-                l2_recipient, // Optional
-                Amount::from_sat(l2_amount_sats),
-                required_confirmations,
-                Amount::from_sat(fee_sats),
-                is_locked,
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        self.app.node.add_created_pending_swap(swap_id);
-        Ok((swap_id, txid))
-    }
-
-    async fn reconstruct_swaps(&self) -> RpcResult<u32> {
-        let mut rwtxn = self.app.node.env().write_txn().map_err(custom_err)?;
-        let count = self
-            .app
-            .node
-            .state()
-            .reconstruct_swaps_from_blockchain(
-                &mut rwtxn,
-                self.app.node.archive(),
-                None, // Use current tip
-            )
-            .map_err(custom_err)?;
-        rwtxn.commit().map_err(custom_err)?;
-        Ok(count)
-    }
-
-    async fn update_swap_l1_txid(
-        &self,
-        swap_id: SwapId,
-        l1_txid_hex: String,
-        confirmations: u32,
-        l2_claimer_address: Option<Address>,
-    ) -> RpcResult<()> {
-        let l1_txid =
-            SwapTxId::from_hex(&l1_txid_hex).map_err(custom_err_msg)?;
-
-        let mut rwtxn = self.app.node.env().write_txn().map_err(custom_err)?;
-
-        // Get current sidechain block hash and height for reference
-        let block_hash = self
-            .app
-            .node
-            .state()
-            .try_get_tip(&rwtxn)
-            .map_err(custom_err)?
-            .ok_or_else(|| custom_err_msg("No tip found"))?;
-        let block_height = self
-            .app
-            .node
-            .state()
-            .try_get_height(&rwtxn)
-            .map_err(custom_err)?
-            .ok_or_else(|| custom_err_msg("No tip height found"))?;
-
-        self.app
-            .node
-            .state()
-            .update_swap_l1_txid(
-                &mut rwtxn,
-                &swap_id,
-                l1_txid,
-                confirmations,
-                None, // l1_claimer_address
-                l2_claimer_address,
-                block_hash,
-                block_height,
-            )
-            .map_err(custom_err)?;
-        rwtxn.commit().map_err(custom_err)?;
-        Ok(())
-    }
-
-    async fn get_swap_status(
-        &self,
-        swap_id: SwapId,
-    ) -> RpcResult<Option<Swap>> {
-        let rotxn = self.app.node.env().read_txn().map_err(custom_err)?;
-        let swap = self
-            .app
-            .node
-            .state()
-            .get_swap(&rotxn, &swap_id)
-            .map_err(custom_err)?;
-        Ok(swap)
-    }
-
-    async fn accept_swap(
-        &self,
-        swap_id: SwapId,
-        l2_claimer_address: Option<Address>,
-        fee_sats: Option<u64>,
-    ) -> RpcResult<Txid> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-
-        let node = &self.app.node;
-        let is_locked = |outpoint: &coinshift::types::OutPoint| -> bool {
-            let Ok(rotxn) = node.env().read_txn() else {
-                return false;
-            };
-            matches!(
-                node.state().is_output_locked_to_swap(&rotxn, outpoint),
-                Ok(Some(_))
-            )
-        };
-
-        let tx = self
-            .app
-            .wallet
-            .create_swap_accept_tx(
-                &accumulator,
-                swap_id,
-                l2_claimer_address,
-                Amount::from_sat(fee_sats.unwrap_or(0)),
-                is_locked,
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn claim_swap(
-        &self,
-        swap_id: SwapId,
-        l2_claimer_address: Option<Address>,
-    ) -> RpcResult<Txid> {
-        // Get swap to verify it's ready and get recipient
-        let rotxn = self.app.node.env().read_txn().map_err(custom_err)?;
-        let swap = self
-            .app
-            .node
-            .state()
-            .get_swap(&rotxn, &swap_id)
-            .map_err(custom_err)?
-            .ok_or_else(|| custom_err_msg("Swap not found"))?;
-
-        if !matches!(swap.state, SwapState::ReadyToClaim) {
-            return Err(custom_err_msg(format!(
-                "Swap is not ready to claim (state: {:?})",
-                swap.state
-            )));
-        }
-
-        // Get locked outputs for this swap
-        // Note: We must query the node directly, not the wallet, because the wallet
-        // filters out SwapPending outputs. Locked outputs are identified by checking
-        // if the output content is SwapPending with the matching swap_id.
-        let all_utxos = self.app.node.get_all_utxos().map_err(custom_err)?;
-
-        // Find locked outputs for this swap (same pattern as verify_swap_locks_utxos in integration tests)
-        let mut locked_outputs = Vec::new();
-        for (outpoint, output) in all_utxos {
-            match &output.content {
-                coinshift::types::OutputContent::SwapPending {
-                    swap_id: locked_swap_id,
-                    ..
-                } => {
-                    if *locked_swap_id == swap_id.0 {
-                        tracing::info!(
-                            "Found locked output for swap {}: {:?}",
-                            swap_id,
-                            outpoint
-                        );
-                        locked_outputs.push((outpoint, output));
-                    } else {
-                        tracing::debug!(
-                            "Output {:?} is SwapPending for different swap_id: {:?}",
-                            outpoint,
-                            locked_swap_id
-                        );
-                    }
-                }
-                other => {
-                    tracing::trace!(
-                        "Output {:?} is not SwapPending (content: {:?})",
-                        outpoint,
-                        other
-                    );
-                }
-            }
-        }
-
-        if locked_outputs.is_empty() {
-            return Err(custom_err_msg(format!(
-                "No locked outputs found for swap {}",
-                swap_id
-            )));
-        }
-
-        // Determine recipient. For open swaps this is the on-chain reservation
-        // recorded by `SwapAccept` — the only value consensus will accept, so
-        // any address the caller passes is ignored rather than silently
-        // producing a claim every node rejects.
-        let height = self
-            .app
-            .node
-            .state()
-            .try_get_height(&rotxn)
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let recipient = self
-            .app
-            .node
-            .state()
-            .entitled_claimer_at(&rotxn, &swap, height)
-            .map_err(custom_err)?
-            .ok_or_else(|| {
-                custom_err_msg(
-                    "Open swap has no live reservation; call accept_swap to \
-                     reserve it (before paying on L1) and claim within the \
-                     acceptance window",
-                )
-            })?;
-        if let Some(requested) = l2_claimer_address
-            && requested != recipient
-        {
-            return Err(custom_err_msg(format!(
-                "Swap is reserved for {recipient}, not {requested}"
-            )));
-        }
-
-        // Add locked outputs to wallet temporarily so they can be used for signing
-        // SwapPending outputs are normally filtered out, but we need them in the wallet
-        // for the authorize() call to find the address and signing key
-        use std::collections::HashMap;
-        let locked_utxos: HashMap<_, _> =
-            locked_outputs.iter().cloned().collect();
-        self.app
-            .wallet
-            .put_utxos(&locked_utxos)
-            .map_err(custom_err)?;
-        tracing::debug!(
-            swap_id = %swap_id,
-            num_locked_outputs = locked_outputs.len(),
-            "Added locked outputs to wallet for signing"
-        );
-
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let l2_claimer_for_tx =
-            swap.l2_recipient.is_none().then_some(recipient);
-        let tx = self
-            .app
-            .wallet
-            .create_swap_claim_tx(
-                &accumulator,
-                swap_id,
-                recipient,
-                locked_outputs,
-                l2_claimer_for_tx,
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn list_swaps(&self) -> RpcResult<Vec<Swap>> {
-        let rotxn = self.app.node.env().read_txn().map_err(custom_err)?;
-        let swaps = self
-            .app
-            .node
-            .state()
-            .load_all_swaps(&rotxn)
-            .map_err(custom_err)?;
-        Ok(swaps)
-    }
-
-    async fn list_swaps_by_recipient(
-        &self,
-        recipient: Address,
-    ) -> RpcResult<Vec<Swap>> {
-        let rotxn = self.app.node.env().read_txn().map_err(custom_err)?;
-        let swaps = self
-            .app
-            .node
-            .state()
-            .get_swaps_by_recipient(&rotxn, &recipient)
-            .map_err(custom_err)?;
-        Ok(swaps)
-    }
-
-    async fn cancel_swap(&self, swap_id: SwapId) -> RpcResult<()> {
-        let creator =
-            self.resolve_swap_creator(&swap_id).map_err(custom_err)?;
-        let mut rwtxn = self.app.node.env().write_txn().map_err(custom_err)?;
-        self.app
-            .node
-            .state()
-            .cancel_swap(&mut rwtxn, &swap_id, creator.as_ref())
-            .map_err(custom_err)?;
-        rwtxn.commit().map_err(custom_err)?;
-        Ok(())
     }
 }
 
