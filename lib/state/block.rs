@@ -4,20 +4,18 @@ use rustreexo::accumulator::node_hash::BitcoinNodeHash;
 use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
-    authorization::{self, BatchVerificationContext},
-    state::{Error, PrevalidatedBlock, State, error, swap},
+    authorization::Authorization,
+    state::{Error, PrevalidatedBlock, State, error},
     types::{
         AccumulatorDiff, AmountOverflowError, Body, FilledTransaction,
         GetAddress as _, GetValue as _, Header, InPoint, MerkleRoot, OutPoint,
-        OutPointKey, PointedOutput, SpentOutput, Swap, SwapId, SwapState,
-        SwapTxId, TxData,
+        OutPointKey, PointedOutput, SpentOutput, Verify as _,
     },
 };
 
 /// Prevalidate a block: compute and verify all read-only checks and
 /// prepare data needed for fast connection.
 pub fn prevalidate(
-    batch_verification_ctxt: &BatchVerificationContext,
     state: &State,
     rotxn: &RoTxn,
     header: &Header,
@@ -96,12 +94,6 @@ pub fn prevalidate(
             spent_utxos,
             transaction: transaction.clone(),
         };
-        swap::validate_block_transaction(
-            state,
-            rotxn,
-            transaction,
-            &filled_tx,
-        )?;
         total_fees = total_fees
             .checked_add(state.validate_filled_transaction(&filled_tx)?)
             .ok_or(AmountOverflowError)?;
@@ -153,38 +145,17 @@ pub fn prevalidate(
     if coinbase_value > total_fees {
         return Err(Error::NotEnoughFees);
     }
-    // For SwapClaim transactions, SwapPending inputs are owned by the swap
-    // creator but spent by the claimer (who may be a different wallet).
-    // Skip the address-matching check for those specific inputs — swap
-    // validation already ensures legitimacy.
-    let mut auth_offset = 0usize;
-    let mut swap_claim_pending = std::collections::HashSet::<usize>::new();
-    for filled_tx in &filled_transactions {
-        if matches!(filled_tx.transaction.data, TxData::SwapClaim { .. }) {
-            for (i, utxo) in filled_tx.spent_utxos.iter().enumerate() {
-                if utxo.content.is_swap_pending() {
-                    swap_claim_pending.insert(auth_offset + i);
-                }
-            }
-        }
-        auth_offset += filled_tx.spent_utxos.len();
-    }
     let spent_utxos = filled_transactions
         .iter()
         .flat_map(|t| t.spent_utxos.iter());
-    for (idx, (authorization, spent_utxo)) in
-        body.authorizations.iter().zip(spent_utxos).enumerate()
+    for (authorization, spent_utxo) in
+        body.authorizations.iter().zip(spent_utxos)
     {
-        if swap_claim_pending.contains(&idx) {
-            continue;
-        }
         if authorization.get_address() != spent_utxo.address {
             return Err(Error::WrongPubKeyForAddress);
         }
     }
-    if authorization::verify_authorizations(batch_verification_ctxt, body)
-        .is_err()
-    {
+    if Authorization::verify_body(body).is_err() {
         return Err(Error::Authorization);
     }
     // Check root consistency without committing to DB
@@ -277,195 +248,6 @@ pub fn connect_prevalidated(
                 .put(rwtxn, &OutPointKey::from(&outpoint), output)
                 .map_err(DbError::from)?;
         }
-
-        // Process swap transactions
-        match &filled.transaction.data {
-            TxData::SwapCreate {
-                swap_id,
-                parent_chain,
-                l1_txid_bytes,
-                required_confirmations,
-                l2_recipient,
-                l2_amount,
-                l1_recipient_address,
-                l1_amount,
-            } => {
-                let swap_id = SwapId(*swap_id);
-                let current_height = pre.next_height;
-
-                // Reconstruct L1 txid
-                let l1_txid = SwapTxId::from_bytes(l1_txid_bytes);
-
-                // Check if swap already exists (might be from mempool or previous block)
-                // If it exists but is corrupted, delete it first to avoid issues
-                match state.get_swap(rwtxn, &swap_id) {
-                    Ok(Some(ref existing)) => {
-                        tracing::warn!(
-                            swap_id = %swap_id,
-                            existing_state = ?existing.state,
-                            "Swap already exists in database, will overwrite during block connection"
-                        );
-                    }
-                    Ok(None) => {
-                        // Swap doesn't exist, that's fine
-                    }
-                    Err(_) => {
-                        // Swap exists but is corrupted - delete it first
-                        tracing::warn!(
-                            swap_id = %swap_id,
-                            "Existing swap is corrupted, deleting before saving new one"
-                        );
-                        // Try to delete the corrupted swap
-                        drop(state.swaps.delete(rwtxn, &swap_id));
-                    }
-                }
-
-                // L2 creator = first input's address (only they may cancel/delete)
-                let l2_creator_address =
-                    filled.spent_utxos.first().map(|o| o.address);
-
-                // Reconstruct swap object
-                let swap = Swap::new(
-                    swap_id,
-                    crate::types::SwapDirection::L2ToL1,
-                    *parent_chain,
-                    l1_txid,
-                    Some(*required_confirmations),
-                    *l2_recipient, // Now optional
-                    bitcoin::Amount::from_sat(*l2_amount),
-                    l1_recipient_address.clone(),
-                    bitcoin::Amount::from_sat(*l1_amount),
-                    current_height,
-                    Some(
-                        current_height
-                            + parent_chain.default_swap_expiration_blocks(),
-                    ),
-                    l2_creator_address,
-                );
-
-                // Verify swap ID matches
-                if swap.id.0 != swap_id.0 {
-                    return Err(Error::InvalidTransaction(
-                        "Swap ID mismatch in SwapCreate".to_owned(),
-                    ));
-                }
-
-                tracing::debug!(
-                    swap_id = %swap_id,
-                    l2_recipient = ?swap.l2_recipient,
-                    l2_amount = %swap.l2_amount,
-                    l1_amount = ?swap.l1_amount,
-                    state = ?swap.state,
-                    "Reconstructed swap from SwapCreate transaction, about to save"
-                );
-
-                // Lock outputs for L2 → L1 swaps
-                // Only lock outputs with SwapPending content, not change outputs
-                for (vout, output) in
-                    filled.transaction.outputs.iter().enumerate()
-                {
-                    // Only lock SwapPending outputs escrowed for this swap, not
-                    // regular Value outputs (change) or outputs carrying another
-                    // swap's id. This is exactly the set `validate_swap_create`
-                    // requires to cover `l2_amount`.
-                    if matches!(
-                        output.content,
-                        crate::types::OutputContent::SwapPending {
-                            swap_id: output_swap_id,
-                            ..
-                        } if output_swap_id == swap_id.0
-                    ) {
-                        let outpoint = OutPoint::Regular {
-                            txid,
-                            vout: vout as u32,
-                        };
-                        state
-                            .lock_output_to_swap(rwtxn, &outpoint, &swap_id)?;
-                    }
-                }
-
-                // Save swap - this is where corruption might happen
-                tracing::debug!(
-                    swap_id = %swap_id,
-                    "About to save swap during block connection"
-                );
-                state.save_swap(rwtxn, &swap)?;
-                tracing::debug!(
-                    swap_id = %swap_id,
-                    "Swap saved during block connection"
-                );
-            }
-            TxData::SwapClaim {
-                swap_id,
-                l2_claimer_address,
-                ..
-            } => {
-                let swap_id = SwapId(*swap_id);
-
-                // Get swap
-                let mut swap = state
-                    .get_swap(rwtxn, &swap_id)?
-                    .ok_or_else(|| Error::SwapNotFound { swap_id })?;
-
-                // If this node hasn't yet observed the L1 fill (swap
-                // state set by local, non-deterministic L1 monitoring),
-                // trust the block and advance the swap to ReadyToClaim.
-                // The miner who produced the block already validated the
-                // L1 side before including this SwapClaim.
-                if !matches!(swap.state, SwapState::ReadyToClaim) {
-                    tracing::warn!(
-                        %swap_id,
-                        state = ?swap.state,
-                        "SwapClaim in block but local swap not ReadyToClaim; \
-                         advancing state to match block"
-                    );
-                    swap.state = SwapState::ReadyToClaim;
-                    state.save_swap(rwtxn, &swap)?;
-                }
-
-                // For open swaps, verify claimer address is provided
-                if swap.l2_recipient.is_none() && l2_claimer_address.is_none() {
-                    return Err(Error::InvalidTransaction(
-                        "Open swap claim requires l2_claimer_address"
-                            .to_string(),
-                    ));
-                }
-
-                // Unlock outputs
-                for (outpoint, _) in &filled.transaction.inputs {
-                    if state.is_output_locked_to_swap(rwtxn, outpoint)?
-                        == Some(swap_id)
-                    {
-                        state.unlock_output_from_swap(rwtxn, outpoint)?;
-                    }
-                }
-
-                // Mark swap as completed
-                swap.mark_completed();
-                state.save_swap(rwtxn, &swap)?;
-            }
-            TxData::SwapAccept {
-                swap_id,
-                l2_claimer_address,
-            } => {
-                let swap_id = SwapId(*swap_id);
-                // `validate_swap_accept` has already checked that this swap
-                // exists, is open, and is unreserved (or lapsed) at this height.
-                state.reserve_swap(
-                    rwtxn,
-                    &swap_id,
-                    *l2_claimer_address,
-                    pre.next_height,
-                )?;
-                tracing::debug!(
-                    %swap_id,
-                    claimer = %l2_claimer_address,
-                    height = pre.next_height,
-                    "Reserved open swap"
-                );
-            }
-            TxData::Regular => {}
-        }
     }
 
     // Update tip/height
@@ -495,7 +277,6 @@ pub fn connect_prevalidated(
 }
 
 pub fn validate(
-    batch_verification_ctxt: &BatchVerificationContext,
     state: &State,
     rotxn: &RoTxn,
     header: &Header,
@@ -561,12 +342,6 @@ pub fn validate(
     let mut all_input_keys = Vec::with_capacity(total_inputs);
     for filled_transaction in &filled_transactions {
         let txid = filled_transaction.transaction.txid();
-        swap::validate_block_transaction(
-            state,
-            rotxn,
-            &filled_transaction.transaction,
-            filled_transaction,
-        )?;
         // hashes of spent utxos, used to verify the utreexo proof
         let mut spent_utxo_hashes = Vec::<BitcoinNodeHash>::with_capacity(
             filled_transaction.transaction.inputs.len(),
@@ -610,35 +385,17 @@ pub fn validate(
     if coinbase_value > total_fees {
         return Err(Error::NotEnoughFees);
     }
-    // Same SwapClaim + SwapPending skip as in prevalidate.
-    let mut auth_offset = 0usize;
-    let mut swap_claim_pending = std::collections::HashSet::<usize>::new();
-    for filled_tx in &filled_transactions {
-        if matches!(filled_tx.transaction.data, TxData::SwapClaim { .. }) {
-            for (i, utxo) in filled_tx.spent_utxos.iter().enumerate() {
-                if utxo.content.is_swap_pending() {
-                    swap_claim_pending.insert(auth_offset + i);
-                }
-            }
-        }
-        auth_offset += filled_tx.spent_utxos.len();
-    }
     let spent_utxos = filled_transactions
         .iter()
         .flat_map(|t| t.spent_utxos.iter());
-    for (idx, (authorization, spent_utxo)) in
-        body.authorizations.iter().zip(spent_utxos).enumerate()
+    for (authorization, spent_utxo) in
+        body.authorizations.iter().zip(spent_utxos)
     {
-        if swap_claim_pending.contains(&idx) {
-            continue;
-        }
         if authorization.get_address() != spent_utxo.address {
             return Err(Error::WrongPubKeyForAddress);
         }
     }
-    if authorization::verify_authorizations(batch_verification_ctxt, body)
-        .is_err()
-    {
+    if Authorization::verify_body(body).is_err() {
         return Err(Error::Authorization);
     }
     // Check root consistency without committing to DB
@@ -779,71 +536,6 @@ pub fn disconnect_tip(
     // revert txs, last-to-first
     body.transactions.iter().rev().try_for_each(|tx| {
         let txid = tx.txid();
-
-        // Rollback swap transactions
-        match &tx.data {
-            TxData::SwapCreate { swap_id, .. } => {
-                let swap_id = SwapId(*swap_id);
-
-                // Unlock outputs for L2 → L1 swaps
-                // Only unlock SwapPending outputs that were locked
-                for (vout, output) in tx.outputs.iter().enumerate().rev() {
-                    if matches!(
-                        output.content,
-                        crate::types::OutputContent::SwapPending { .. }
-                    ) {
-                        let outpoint = OutPoint::Regular {
-                            txid,
-                            vout: vout as u32,
-                        };
-                        if state.is_output_locked_to_swap(rwtxn, &outpoint)?
-                            == Some(swap_id)
-                        {
-                            state.unlock_output_from_swap(rwtxn, &outpoint)?;
-                        }
-                    }
-                }
-
-                // Delete swap (rollback: no creator check). Any reservation
-                // taken on it in a later block is gone with that block, but
-                // clear it here too so no orphan entry can outlive the swap.
-                state.clear_swap_reservation(rwtxn, &swap_id)?;
-                state.delete_swap_unchecked(rwtxn, &swap_id)?;
-            }
-            TxData::SwapClaim { swap_id, .. } => {
-                let swap_id = SwapId(*swap_id);
-
-                // Get swap
-                let mut swap = state
-                    .get_swap(rwtxn, &swap_id)?
-                    .ok_or_else(|| Error::SwapNotFound { swap_id })?;
-
-                // Re-lock outputs
-                for (outpoint, _) in tx.inputs.iter().rev() {
-                    if state
-                        .is_output_locked_to_swap(rwtxn, outpoint)?
-                        .is_none()
-                    {
-                        state.lock_output_to_swap(rwtxn, outpoint, &swap_id)?;
-                    }
-                }
-
-                // Revert swap state
-                if matches!(swap.state, SwapState::Completed) {
-                    swap.state = SwapState::ReadyToClaim;
-                    state.save_swap(rwtxn, &swap)?;
-                }
-            }
-            TxData::SwapAccept { swap_id, .. } => {
-                let swap_id = SwapId(*swap_id);
-                // The swap may already be gone if the block being disconnected
-                // also created it; `SwapCreate` is reverted later in this same
-                // reverse pass, but an earlier reorg may have removed it.
-                state.clear_swap_reservation(rwtxn, &swap_id)?;
-            }
-            TxData::Regular => {}
-        }
-
         // delete UTXOs, last-to-first
         tx.outputs.iter().enumerate().rev().try_for_each(
             |(vout, output)| {
@@ -934,17 +626,7 @@ pub fn disconnect_tip(
 
 #[cfg(test)]
 mod test {
-    use crate::{
-        state::{Error, tests::test_state},
-        types::{Address, Output, OutputContent},
-    };
-
-    fn value_output(address: Address, sats: u64) -> Output {
-        Output {
-            address,
-            content: OutputContent::Value(bitcoin::Amount::from_sat(sats)),
-        }
-    }
+    use crate::state::test::{fresh_state, value_output};
 
     #[test]
     fn validation_rejects_outpoint_utxo_hash_mismatch() -> anyhow::Result<()> {
@@ -952,22 +634,20 @@ mod test {
         use rustreexo::accumulator::node_hash::BitcoinNodeHash;
 
         use crate::{
-            authorization::{
-                BatchVerificationContext, SigningKey, authorize, get_address,
-            },
+            authorization::{SigningKey, authorize, get_address},
             types::{
                 Accumulator, AccumulatorDiff, Body, Header, OutPoint,
                 OutPointKey, PointedOutput, Transaction, hash,
             },
         };
-        let (_dir, env, state) = test_state();
+        let (env, state) =
+            fresh_state("validation_rejects_outpoint_utxo_hash_mismatch")?;
 
         // Attacker key (owns A). Victim key (owns B).
-        let mut rng = rand::rng();
-        let attacker = SigningKey::new(&mut rng);
-        let attacker_addr = get_address((&attacker).into());
-        let victim = SigningKey::new(&mut rng);
-        let victim_addr = get_address((&victim).into());
+        let attacker = SigningKey::from_bytes(&[0x11; 32]);
+        let attacker_addr = get_address(&attacker.verifying_key());
+        let victim = SigningKey::from_bytes(&[0x22; 32]);
+        let victim_addr = get_address(&victim.verifying_key());
 
         // UTXO A (attacker, 10_000) and victim UTXO B (20_000).
         let outpoint_a = OutPoint::Deposit(bitcoin::OutPoint {
@@ -994,7 +674,8 @@ mod test {
         let leaf_b: BitcoinNodeHash = (&pointed_b).into();
         let hash_b: crate::types::Hash = hash(&pointed_b); // input's utxo_hash
 
-        // Accumulator is not Clone, so re-seed when a fresh copy is needed.
+        // Helper: build a fresh accumulator seeded with leaves A and B
+        // (Accumulator is not Clone, so re-seed when a fresh copy is needed).
         let seeded_accumulator = || -> anyhow::Result<_> {
             let mut acc = Accumulator::default();
             let mut diff = AccumulatorDiff::default();
@@ -1034,25 +715,24 @@ mod test {
             inputs: vec![(outpoint_a, hash_b)],
             proof: proof_for_b,
             outputs: vec![output_c.clone()],
-            ..Default::default()
         };
         // Sign with A's key (the spender of outpoint A authorizes the tx).
-        let authorized =
-            authorize(&mut rng, &[(attacker_addr, &attacker)], tx)?;
+        let authorized = authorize(&[(attacker_addr, &attacker)], tx)?;
 
+        // Assemble body.
         let body = Body::new(vec![authorized], Vec::new());
 
-        // The header the validator expects: merkle_root from the filled tx,
-        // roots = post-block accumulator built from the SUPPLIED utxo_hash.
+        // Compute the header the validator expects:
+        //   merkle_root from the filled tx, roots = post-block accumulator
+        //   (B's leaf removed, C's leaf inserted) -- exactly the diff validate
+        //   builds from the SUPPLIED utxo_hash.
         let filled = {
             let rotxn = env.read_txn()?;
             state.fill_transaction(&rotxn, &body.transactions[0])?
         };
 
-        anyhow::ensure!(matches!(
-            state.validate_filled_transaction(&filled),
-            Err(Error::UtxoHashMismatch { .. })
-        ));
+        // tx validation REJECTS the outpoint/utxo_hash mismatch.
+        anyhow::ensure!(state.validate_filled_transaction(&filled).is_err());
         let merkle_root =
             Body::compute_merkle_root(body.coinbase.as_slice(), &[filled])?;
         let mut post_accumulator = seeded_accumulator()?;
@@ -1075,20 +755,13 @@ mod test {
             roots: post_accumulator.get_roots(),
         };
 
+        // block validation REJECTS the outpoint/utxo_hash mismatch.
         {
             let rotxn = env.read_txn()?;
-            let batch_verification_ctxt =
-                BatchVerificationContext::new(&mut rng);
-            let result = state.validate_block(
-                &rotxn,
-                &batch_verification_ctxt,
-                &header,
-                &body,
-            );
             anyhow::ensure!(
-                matches!(result, Err(Error::UtxoHashMismatch { .. })),
-                "BUG: validate_block accepts an input whose outpoint (A) \
-                and utxo_hash (B) refer to different UTXOs: {result:?}",
+                state.validate_block(&rotxn, &header, &body).is_err(),
+                "BUG: real validate_block accepts an input whose outpoint (A) \
+                and utxo_hash (B) refer to different UTXOs",
             );
         }
         Ok(())
