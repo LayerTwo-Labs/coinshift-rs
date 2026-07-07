@@ -17,12 +17,8 @@ use tokio::{spawn, task::JoinHandle, time::Duration};
 
 use crate::{
     archive::Archive,
-    authorization::BatchVerificationContext,
     state::State,
-    types::{
-        AuthorizedTransaction, Hash, Tip, Version, hash,
-        net::ResolvedSeedAddress, schema,
-    },
+    types::{AuthorizedTransaction, Hash, Network, Tip, Version, hash, schema},
 };
 
 mod channel_pool;
@@ -110,10 +106,7 @@ pub struct PeerResponseItem {
 #[must_use]
 #[derive(Debug)]
 pub enum Info {
-    Error {
-        err: ConnectionError,
-        resolved_addr: ResolvedSeedAddress,
-    },
+    Error(ConnectionError),
     /// Need Mainchain ancestors for the specified tip
     NeedMainchainAncestors {
         main_hash: bitcoin::BlockHash,
@@ -125,10 +118,29 @@ pub enum Info {
     Response(Box<(ResponseMessage, Request)>),
 }
 
+impl From<ConnectionError> for Info {
+    fn from(err: ConnectionError) -> Self {
+        Self::Error(err)
+    }
+}
+
+impl<E, T> From<Result<T, E>> for Info
+where
+    ConnectionError: From<E>,
+    Info: From<T>,
+{
+    fn from(res: Result<T, E>) -> Self {
+        match res {
+            Ok(value) => value.into(),
+            Err(err) => Self::Error(err.into()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Connection {
     pub(in crate::net) inner: quinn::Connection,
-    pub magic_bytes: message::MagicBytes,
+    pub network: Network,
 }
 
 impl Connection {
@@ -167,19 +179,16 @@ impl Connection {
         Self::MIN_READ_RESPONSE_TIMEOUT.saturating_add(body_allowance)
     }
 
-    pub fn new(
-        connection: quinn::Connection,
-        magic_bytes: message::MagicBytes,
-    ) -> Self {
+    pub fn new(connection: quinn::Connection, network: Network) -> Self {
         Self {
             inner: connection,
-            magic_bytes,
+            network,
         }
     }
 
     pub async fn from_connecting(
         connecting: quinn::Connecting,
-        magic_bytes: message::MagicBytes,
+        network: Network,
     ) -> Result<Self, quinn::ConnectionError> {
         let addr = connecting.remote_address();
         tracing::trace!(%addr, "connecting to peer");
@@ -187,7 +196,7 @@ impl Connection {
         tracing::info!(%addr, "connected successfully to peer");
         Ok(Self {
             inner: connection,
-            magic_bytes,
+            network,
         })
     }
 
@@ -201,7 +210,7 @@ impl Connection {
         rx.read_exact(&mut magic_bytes)
             .await
             .map_err(error::connection::Receive::ReadMagic)?;
-        if magic_bytes != self.magic_bytes {
+        if magic_bytes != message::magic_bytes(self.network) {
             return Err(
                 error::connection::Receive::BadMagic(magic_bytes).into()
             );
@@ -227,7 +236,7 @@ impl Connection {
             "Sending heartbeat"
         );
         let message = RequestMessageRef::from(heartbeat);
-        let mut message_buf = self.magic_bytes.to_vec();
+        let mut message_buf = message::magic_bytes(self.network).to_vec();
         bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &message)?;
         send.write_all(&message_buf).await.map_err(|err| {
             error::connection::Send::Write {
@@ -240,7 +249,7 @@ impl Connection {
     }
 
     async fn receive_response(
-        expected_magic_bytes: message::MagicBytes,
+        network: Network,
         mut recv: RecvStream,
         read_response_limit: NonZeroUsize,
     ) -> ResponseResult {
@@ -249,7 +258,7 @@ impl Connection {
         recv.read_exact(&mut magic_bytes)
             .await
             .map_err(error::connection::Receive::ReadMagic)?;
-        if magic_bytes != expected_magic_bytes {
+        if magic_bytes != message::magic_bytes(network) {
             return Err(
                 error::connection::Receive::BadMagic(magic_bytes).into()
             );
@@ -277,7 +286,7 @@ impl Connection {
             "Sending request"
         );
         let message = RequestMessageRef::from(request);
-        let mut message_buf = self.magic_bytes.to_vec();
+        let mut message_buf = message::magic_bytes(self.network).to_vec();
         bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &message)?;
         send.write_all(&message_buf).await.map_err(|err| {
             error::connection::Send::Write {
@@ -292,7 +301,7 @@ impl Connection {
         // 10MB) block response on a slow or congested link is not aborted.
         let response = match tokio::time::timeout(
             Self::response_read_timeout(read_response_limit),
-            Self::receive_response(self.magic_bytes, recv, read_response_limit),
+            Self::receive_response(self.network, recv, read_response_limit),
         )
         .await
         {
@@ -305,7 +314,7 @@ impl Connection {
     // Send a pre-serialized response, where the response does not include
     // magic bytes
     async fn send_serialized_response(
-        magic_bytes: message::MagicBytes,
+        network: Network,
         mut response_tx: SendStream,
         serialized_response: &[u8],
     ) -> Result<(), error::connection::SendResponse> {
@@ -314,7 +323,9 @@ impl Connection {
             "Sending response"
         );
         async {
-            response_tx.write_all(&magic_bytes).await?;
+            response_tx
+                .write_all(&message::magic_bytes(network))
+                .await?;
             response_tx.write_all(serialized_response).await
         }
         .await
@@ -330,7 +341,7 @@ impl Connection {
     }
 
     async fn send_response(
-        magic_bytes: message::MagicBytes,
+        network: Network,
         mut response_tx: SendStream,
         response: ResponseMessage,
     ) -> Result<(), error::connection::SendResponse> {
@@ -339,7 +350,7 @@ impl Connection {
             send_id = %response_tx.id(),
             "Sending response"
         );
-        let mut message_buf = magic_bytes.to_vec();
+        let mut message_buf = message::magic_bytes(network).to_vec();
         bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &response)?;
         response_tx.write_all(&message_buf).await.map_err(|err| {
             {
@@ -354,11 +365,9 @@ impl Connection {
 }
 
 pub struct ConnectionContext {
-    pub env: sneed::Env<heed::WithoutTls>,
+    pub env: sneed::Env,
     pub archive: Archive,
-    pub batch_verification_ctxt: BatchVerificationContext,
-    pub magic_bytes: message::MagicBytes,
-    pub resolved_address: ResolvedSeedAddress,
+    pub network: Network,
     pub state: State,
 }
 
@@ -441,7 +450,6 @@ pub fn handle(
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
     let received_msg_successfully = Arc::new(AtomicBool::new(false));
-    let resolved_addr = ctxt.resolved_address.clone();
     let connection_task = {
         let info_tx = info_tx.clone();
         let received_msg_successfully = received_msg_successfully.clone();
@@ -461,9 +469,8 @@ pub fn handle(
         if let Err(err) = connection_task().await {
             tracing::error!(%addr, "connection task error, sending on info_tx: {err:#}");
 
-            if let Err(send_error) =
-                info_tx.unbounded_send(Info::Error { err, resolved_addr })
-                && let Info::Error { err, .. } = send_error.into_inner()
+            if let Err(send_error) = info_tx.unbounded_send(err.into())
+                && let Info::Error(err) = send_error.into_inner()
             {
                 tracing::warn!("Failed to send error to receiver: {err}")
             }
@@ -489,15 +496,13 @@ pub fn connect(
     let (info_tx, info_rx) = mpsc::unbounded();
     let (mailbox_tx, mailbox_rx) = mailbox::new();
     let internal_message_tx = mailbox_tx.internal_message_tx.clone();
-    let resolved_addr = ctxt.resolved_address.clone();
     let connection_task = {
         let received_msg_successfully = received_msg_successfully.clone();
         let status_repr = status_repr.clone();
         let info_tx = info_tx.clone();
         move || async move {
             let connection =
-                Connection::from_connecting(connecting, ctxt.magic_bytes)
-                    .await?;
+                Connection::from_connecting(connecting, ctxt.network).await?;
             status_repr.store(
                 PeerConnectionStatus::Connected.as_repr(),
                 atomic::Ordering::SeqCst,
@@ -516,9 +521,8 @@ pub fn connect(
     };
     let task = spawn(async move {
         if let Err(err) = connection_task().await
-            && let Err(send_error) =
-                info_tx.unbounded_send(Info::Error { err, resolved_addr })
-            && let Info::Error { err, .. } = send_error.into_inner()
+            && let Err(send_error) = info_tx.unbounded_send(err.into())
+            && let Info::Error(err) = send_error.into_inner()
         {
             tracing::warn!("Failed to send error to receiver: {err}")
         }
