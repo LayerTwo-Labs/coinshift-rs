@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use bitcoin::hashes::Hash as _;
+use blake3::Hasher;
 use borsh::{BorshDeserialize, BorshSerialize};
 use const_hex::FromHex;
 use serde::{Deserialize, Serialize};
@@ -227,44 +228,6 @@ impl std::fmt::Display for M6id {
     }
 }
 
-impl utoipa::PartialSchema for M6id {
-    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        let obj =
-            utoipa::openapi::Object::with_type(utoipa::openapi::Type::String);
-        utoipa::openapi::RefOr::T(utoipa::openapi::Schema::Object(obj))
-    }
-}
-
-impl utoipa::ToSchema for M6id {
-    fn name() -> std::borrow::Cow<'static, str> {
-        std::borrow::Cow::Borrowed("M6id")
-    }
-}
-
-/// A block hash that is known to be non-zero. Bitcoin core often uses the
-/// all-zeros block hash to represent `Option::<bitcoin::BlockHash>::None`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[repr(transparent)]
-#[serde(transparent)]
-pub struct NonZeroBitcoinBlockHash(bitcoin::BlockHash);
-
-impl NonZeroBitcoinBlockHash {
-    pub fn new(block_hash: bitcoin::BlockHash) -> Option<Self> {
-        if block_hash == bitcoin::BlockHash::all_zeros() {
-            None
-        } else {
-            Some(Self(block_hash))
-        }
-    }
-}
-
-impl std::fmt::Display for NonZeroBitcoinBlockHash {
-    #[inline(always)]
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 pub fn hash<T>(data: &T) -> Hash
 where
     T: BorshSerialize + ?Sized,
@@ -284,7 +247,7 @@ where
 {
     thread_local! {
         static HASHER: std::cell::RefCell<blake3::Hasher> =
-            std::cell::RefCell::new(blake3::Hasher::new());
+            std::cell::RefCell::new(Hasher::new());
     }
 
     HASHER.with(|hasher| {
