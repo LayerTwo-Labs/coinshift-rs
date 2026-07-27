@@ -981,6 +981,39 @@ pub mod mainchain {
 
     #[derive(Clone, Debug)]
     #[repr(transparent)]
+    pub struct MiningClient<T>(
+        pub generated::mining_service_client::MiningServiceClient<T>,
+    );
+
+    impl<T> MiningClient<T>
+    where
+        T: super::Transport,
+    {
+        pub fn new(inner: T) -> Self {
+            Self(
+                generated::mining_service_client::MiningServiceClient::<T>::new(
+                    inner,
+                ),
+            )
+        }
+
+        pub async fn generate_to_address(
+            &mut self,
+            blocks: u32,
+            address: &bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+        ) -> Result<(), super::Error> {
+            let request = generated::GenerateToAddressRequest {
+                blocks: Some(blocks),
+                address: address.assume_checked_ref().to_string(),
+            };
+            let _resp: generated::GenerateToAddressResponse =
+                self.0.generate_to_address(request).await?.into_inner();
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    #[repr(transparent)]
     pub struct ValidatorClient<T>(
         pub generated::validator_service_client::ValidatorServiceClient<T>,
     );
