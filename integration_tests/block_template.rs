@@ -3,15 +3,19 @@
 use bip300301_enforcer_integration_tests::{
     integration_test::{activate_sidechain, fund_enforcer, propose_sidechain},
     setup::{
-        Mode, Network, PostSetup as EnforcerPostSetup, PreSetup, SetupOpts,
+        Mode, Network, PostSetup as EnforcerPostSetup,
+        PreSetup as EnforcerPreSetup, SetupOpts as EnforcerSetupOpts,
         Sidechain as _,
     },
-    util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
+    util::{
+        AbortOnDrop, AsyncTrial, BinPaths as EnforcerBinPaths,
+        TestFailureCollector, TestFileRegistry,
+    },
 };
-use coinshift_app_rpc_api::RpcClient as _;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
+use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -22,14 +26,17 @@ use crate::{
 
 /// Initial setup for the test
 async fn setup(
-    bin_paths: &BinPaths,
+    enforcer_bin_paths: &EnforcerBinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<EnforcerPostSetup> {
-    let pre_setup = PreSetup::new(&bin_paths.others, Network::Regtest)?;
-    let setup_opts: SetupOpts = Default::default();
-    let mut enforcer_post_setup = pre_setup
-        .setup(Mode::Mempool, setup_opts, res_tx.clone())
-        .await?;
+    let enforcer_pre_setup =
+        EnforcerPreSetup::new(enforcer_bin_paths, Network::Regtest)?;
+    let mut enforcer_post_setup = {
+        let setup_opts: EnforcerSetupOpts = Default::default();
+        enforcer_pre_setup
+            .setup(Mode::Mempool, setup_opts, res_tx.clone())
+            .await?
+    };
     let () = propose_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
     tracing::info!("Proposed sidechain successfully");
     let () = activate_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
@@ -42,17 +49,18 @@ async fn block_template_task(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let mut enforcer_post_setup = setup(&bin_paths, res_tx.clone()).await?;
+    let mut enforcer_post_setup =
+        setup(&bin_paths.others, res_tx.clone()).await?;
     let sidechain = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
+            thunder_app: bin_paths.thunder()?.clone(),
             data_dir_suffix: None,
         },
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup Coinshift node successfully");
+    tracing::info!("Setup thunder node successfully");
 
     tracing::debug!("Checking that the first template is empty");
     let template = sidechain.rpc_client.get_block_template().await?;
