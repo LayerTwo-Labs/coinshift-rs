@@ -1,10 +1,2 @@
 /target
-.env
-.env.*
-.DS_Store
-*.swp
-*.swo
-*~
-.idea/
-.vscode/
-.claude/
+/integrationtests.env
