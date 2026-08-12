@@ -1,8 +1,14 @@
-FROM rust:1.98-slim-bookworm AS builder
-
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
-
+# The Rust version is NOT pinned by this tag — it comes from
+# rust-toolchain.toml, which rustup in this image reads. The tag only
+# bootstraps rustup, so it deliberately floats on the latest 1.x.
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /workspace
+
+# Install the pinned toolchain before copying the source, so the download
+# is cached in its own layer and is not invalidated by code changes.
+COPY rust-toolchain.toml .
+RUN rustup toolchain install
+
 COPY . .
 
 RUN cargo build --locked --release
@@ -10,14 +16,12 @@ RUN cargo build --locked --release
 # Runtime stage
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /workspace/target/release/coinshift_app /bin/coinshift_app
-COPY --from=builder /workspace/target/release/coinshift_app_cli /bin/coinshift_app_cli
+COPY --from=builder /workspace/target/release/thunder_app /bin/thunder_app
+COPY --from=builder /workspace/target/release/thunder_app_cli /bin/thunder_app_cli
 
 # Verify we placed the binary in the right place, 
 # and that it's executable.
-RUN coinshift_app --help
+RUN thunder_app --help
 
-ENTRYPOINT ["coinshift_app"]
+ENTRYPOINT ["thunder_app"]
 
