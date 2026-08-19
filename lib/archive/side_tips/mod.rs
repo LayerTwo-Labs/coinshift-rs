@@ -237,8 +237,6 @@ impl SideTips {
     /// Disconnect a sidechain tip, if it is present.
     /// The caller MUST also disconnect any descendant tips before calling any
     /// other method.
-    // coinshift keeps no delete_body, so no caller exists yet.
-    #[allow(dead_code)]
     pub(in crate::archive) unsafe fn disconnect_sidechain_tip(
         &self,
         rwtxn: &mut RwTxn,

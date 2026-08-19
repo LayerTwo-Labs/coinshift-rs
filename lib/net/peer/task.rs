@@ -73,15 +73,10 @@ impl ConnectionTask {
                 .side_tips()
                 .get_mainchain_tip(&rotxn)
                 .map_err(archive::Error::from)?;
-            // A node that never synced its mainchain state holds no tip to
-            // compare the peer against.
-            let Some(side_tips_tip_info) = side_tips_tip.tip_info else {
-                return Ok(None);
-            };
             if !ctxt.archive.is_main_descendant(
                 &rotxn,
                 peer_tip_info.tip.main_block_hash,
-                side_tips_tip_info.block_hash,
+                side_tips_tip.block_hash(),
             )? {
                 return Ok(None);
             }
@@ -690,11 +685,7 @@ impl ConnectionTask {
         let txid = tx.transaction.txid();
         let validate_tx_result = {
             let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-            ctxt.state.validate_transaction(
-                &rotxn,
-                &ctxt.batch_verification_ctxt,
-                &tx,
-            )
+            ctxt.state.validate_transaction(&rotxn, &tx)
         };
         match validate_tx_result {
             Err(err) => {
@@ -944,16 +935,15 @@ impl ConnectionTask {
                     .await?;
                 }
                 MailboxItem::PeerResponse(peer_response) => {
-                    let info = match peer_response.response {
-                        Ok(resp) => Info::Response(Box::new((
-                            resp,
-                            peer_response.request,
-                        ))),
-                        Err(err) => Info::Error {
-                            err: err.into(),
-                            resolved_addr: ctxt.resolved_address.clone(),
-                        },
-                    };
+                    let info = peer_response
+                        .response
+                        .map(|resp| {
+                            Info::Response(Box::new((
+                                resp,
+                                peer_response.request,
+                            )))
+                        })
+                        .into();
                     if self.info_tx.unbounded_send(info).is_err() {
                         tracing::error!("Failed to send response info")
                     };
