@@ -1,30 +1,26 @@
 use std::path::PathBuf;
 
-use sneed::{
-    EnvError, db::error::Error as DbError, rwtxn::Error as RwTxnError,
-};
+use sneed::{db::error as db, env::error as env, rwtxn::error as rwtxn};
+use thiserror::Error;
+use transitive::Transitive;
 
-use super::side_tips;
 use crate::types::{BlockHash, Version};
 
 #[allow(clippy::duplicated_attributes)]
-#[derive(Debug, thiserror::Error, transitive::Transitive)]
+#[derive(Debug, Error, Transitive)]
 #[transitive(
-    from(sneed::db::error::Delete, DbError),
-    from(sneed::db::error::Get, DbError),
-    from(sneed::db::error::Last, DbError),
-    from(sneed::db::error::Put, DbError),
-    from(sneed::db::error::TryGet, DbError),
-    from(side_tips::error::DisconnectMainchainTip, side_tips::Error),
-    from(side_tips::error::DisconnectSidechainTip, side_tips::Error)
+    from(db::Delete, db::Error),
+    from(db::Put, db::Error),
+    from(db::TryGet, db::Error),
+    from(env::CreateDb, env::Error)
 )]
 pub enum Error {
     #[error(transparent)]
-    Db(#[from] DbError),
+    Db(#[from] db::Error),
     #[error("Database env error")]
-    DbEnv(#[from] EnvError),
+    DbEnv(#[from] env::Error),
     #[error("Database write error")]
-    DbWrite(#[from] RwTxnError),
+    DbWrite(#[from] rwtxn::Error),
     #[error(
         "Incompatible DB version ({}). Please clear the DB (`{}`) and re-sync",
         .version,
@@ -64,12 +60,4 @@ pub enum Error {
     NoMainHeaderInfo(bitcoin::BlockHash),
     #[error("no height info for mainchain block hash {0}")]
     NoMainHeight(bitcoin::BlockHash),
-    #[error(transparent)]
-    SideTips(Box<side_tips::Error>),
-}
-
-impl From<side_tips::Error> for Error {
-    fn from(err: side_tips::Error) -> Self {
-        Self::SideTips(Box::new(err))
-    }
 }
