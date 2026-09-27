@@ -22,13 +22,9 @@ use tokio::{
 
 use crate::{
     archive::{self, Archive},
-    node::{
-        FatalErrorTx,
-        error::mainchain_task::{self as error, Error},
-        supervise,
-    },
+    node::error::mainchain_task::{self as error, Error},
     types::{
-        BmmResult, NonZeroBitcoinBlockHash,
+        BmmResult,
         proto::{
             self,
             mainchain::{
@@ -37,34 +33,54 @@ use crate::{
             },
         },
     },
+    util::ErrorChain,
 };
 
 /// Request data from the mainchain node
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Request {
     /// Request missing mainchain ancestor header/infos
-    AncestorInfos(NonZeroBitcoinBlockHash),
+    AncestorInfos(bitcoin::BlockHash),
 }
 
 /// Response indicating that a request has been fulfilled
 #[derive(Debug)]
 pub(super) enum Response {
     /// Response bool indicates if the requested header was available
-    AncestorInfos(Result<bool, error::Response>),
+    AncestorInfos(bitcoin::BlockHash, Result<bool, error::Response>),
+}
+
+impl From<&Response> for Request {
+    fn from(resp: &Response) -> Self {
+        match resp {
+            Response::AncestorInfos(block_hash, _) => {
+                Request::AncestorInfos(*block_hash)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Event {
+    Block(MainchainBlockEvent),
+    Response(Response),
 }
 
 struct ContextMut<'a, Transport> {
     env: &'a sneed::Env<heed::WithoutTls>,
     archive: &'a Archive,
     mainchain: &'a mut ValidatorClient<Transport>,
+    event_tx: &'a mut UnboundedSender<Event>,
 }
 
 struct MainchainTask<Transport = tonic::transport::Channel> {
     env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
     mainchain: ValidatorClient<Transport>,
-    request_rx: UnboundedReceiver<(Request, oneshot::Sender<Response>)>,
-    event_tx: UnboundedSender<MainchainBlockEvent>,
+    // receive a request, and optional oneshot sender to send the result to
+    // instead of sending on `response_tx`
+    request_rx: UnboundedReceiver<(Request, Option<oneshot::Sender<Response>>)>,
+    event_tx: UnboundedSender<Event>,
 }
 
 impl<Transport> MainchainTask<Transport>
@@ -78,7 +94,7 @@ where
         cusf_mainchain: &mut ValidatorClient<Transport>,
     ) -> Result<
         (
-            NonZeroBitcoinBlockHash,
+            bitcoin::BlockHash,
             impl Stream<Item = Result<MainchainBlockEvent, proto::Error>> + 'static,
         ),
         proto::Error,
@@ -111,18 +127,20 @@ where
         env: &sneed::Env<heed::WithoutTls>,
         archive: &Archive,
         cusf_mainchain: &mut ValidatorClient<Transport>,
-        block_hash: NonZeroBitcoinBlockHash,
+        block_hash: bitcoin::BlockHash,
     ) -> Result<bool, error::RequestAncestorInfos> {
-        {
+        if block_hash == bitcoin::BlockHash::all_zeros() {
+            return Ok(true);
+        } else {
             let rotxn = env.read_txn().map_err(EnvError::from)?;
             if archive
-                .try_get_main_header_info(&rotxn, block_hash.as_ref())?
+                .try_get_main_header_info(&rotxn, &block_hash)?
                 .is_some()
             {
                 return Ok(true);
             }
         }
-        let mut current_block_hash = block_hash.get();
+        let mut current_block_hash = block_hash;
         let mut current_height = None;
         let mut block_infos =
             Vec::<(mainchain::BlockHeaderInfo, mainchain::BlockInfo)>::new();
@@ -191,33 +209,34 @@ where
     fn sync_side_tips_to_tip(
         mut rwtxn: RwTxn,
         archive: &Archive,
-        mainchain_tip: NonZeroBitcoinBlockHash,
-        event_tx: &mut UnboundedSender<MainchainBlockEvent>,
+        mainchain_tip: bitcoin::BlockHash,
+        event_tx: &mut UnboundedSender<Event>,
     ) -> Result<(), error::SyncSideTipsToTip> {
         let side_tips_tip = archive
             .side_tips()
             .get_mainchain_tip(&rwtxn)
             .map_err(archive::Error::from)?;
-        let common_ancestor =
-            if side_tips_tip.block_hash() == bitcoin::BlockHash::all_zeros() {
-                bitcoin::BlockHash::all_zeros()
-            } else {
-                archive.last_common_main_ancestor(
-                    &rwtxn,
-                    mainchain_tip.get(),
-                    side_tips_tip.block_hash(),
-                )?
-            };
+        let common_ancestor = if side_tips_tip.block_hash()
+            == bitcoin::BlockHash::all_zeros()
+            || mainchain_tip == bitcoin::BlockHash::all_zeros()
+        {
+            bitcoin::BlockHash::all_zeros()
+        } else {
+            archive.last_common_main_ancestor(
+                &rwtxn,
+                mainchain_tip,
+                side_tips_tip.block_hash(),
+            )?
+        };
         let mut side_tips_tip_info = side_tips_tip.tip_info;
         let extract_tip = |tip_info: Option<BlockHeaderInfo>| {
-            tip_info.map_or(bitcoin::BlockHash::all_zeros(), |info| {
-                info.block_hash.get()
-            })
+            tip_info
+                .map_or(bitcoin::BlockHash::all_zeros(), |info| info.block_hash)
         };
         let mut events = Vec::new();
         // disconnect mainchain state tip until common ancestor is reached
         while let Some(main_state_tip_info) = side_tips_tip_info {
-            if main_state_tip_info.block_hash.get() == common_ancestor {
+            if main_state_tip_info.block_hash == common_ancestor {
                 break;
             }
             let main_state_prev_tip_info = if main_state_tip_info
@@ -232,10 +251,7 @@ where
                 )?)
             };
             let bmm_commitment = archive
-                .get_main_block_info(
-                    &rwtxn,
-                    main_state_tip_info.block_hash.as_ref(),
-                )?
+                .get_main_block_info(&rwtxn, &main_state_tip_info.block_hash)?
                 .bmm_commitment;
             let () = archive
                 .side_tips()
@@ -246,12 +262,12 @@ where
                 )
                 .map_err(archive::Error::from)?;
             events.push(MainchainBlockEvent::DisconnectBlock {
-                block_hash: main_state_tip_info.block_hash.get(),
+                block_hash: main_state_tip_info.block_hash,
             });
             side_tips_tip_info = main_state_prev_tip_info;
         }
         // connect mainchain state tip until mainchain tip is reached
-        while extract_tip(side_tips_tip_info) != mainchain_tip.get() {
+        while extract_tip(side_tips_tip_info) != mainchain_tip {
             // Batch iterator items
             const BATCH_SIZE: usize = 32;
             let main_header_infos: smallvec::SmallVec<[_; BATCH_SIZE]> = {
@@ -260,7 +276,7 @@ where
                 archive
                     .main_ancestor_header_infos_rev(
                         &rwtxn,
-                        mainchain_tip.get(),
+                        mainchain_tip,
                         start_height,
                     )
                     .take(BATCH_SIZE)
@@ -269,7 +285,7 @@ where
             for main_header_info in main_header_infos {
                 let main_block_info = archive.get_main_block_info(
                     &rwtxn,
-                    main_header_info.block_hash.as_ref(),
+                    &main_header_info.block_hash,
                 )?;
                 let bmm_commitment = 'bmm_commitment: {
                     let Some(side_block_hash) = main_block_info.bmm_commitment
@@ -314,7 +330,7 @@ where
                     .map_err(|err| {
                         let err =
                             archive::side_tips::Error::ConnectMainchainTip {
-                                tip: main_header_info.block_hash.get(),
+                                tip: main_header_info.block_hash,
                                 source: err,
                             };
                         archive::Error::SideTips(err)
@@ -330,7 +346,7 @@ where
         // emit events
         for event in events {
             event_tx
-                .unbounded_send(event)
+                .unbounded_send(Event::Block(event))
                 .map_err(|err| err.into_send_error())?;
         }
         Ok(())
@@ -339,7 +355,7 @@ where
     fn handle_block_event(
         env: &sneed::Env<heed::WithoutTls>,
         archive: &Archive,
-        event_tx: &mut UnboundedSender<MainchainBlockEvent>,
+        event_tx: &mut UnboundedSender<Event>,
         event: proto::mainchain::Event,
     ) -> Result<(), error::HandleBlockEvent> {
         let mut rwtxn = env
@@ -404,7 +420,7 @@ where
                     .map_err(|err| {
                         let err =
                             archive::side_tips::Error::ConnectMainchainTip {
-                                tip: header_info.block_hash.get(),
+                                tip: header_info.block_hash,
                                 source: err,
                             };
                         archive::Error::SideTips(err)
@@ -444,7 +460,7 @@ where
             .commit()
             .map_err(|err| error::HandleBlockEvent::DbWrite(err.into()))?;
         event_tx
-            .unbounded_send(event)
+            .unbounded_send(Event::Block(event))
             .map_err(|err| err.into_send_error())?;
         Ok(())
     }
@@ -452,7 +468,7 @@ where
     async fn handle_request(
         ctxt: ContextMut<'_, Transport>,
         request: Request,
-        response_tx: oneshot::Sender<Response>,
+        response_tx: Option<oneshot::Sender<Response>>,
     ) -> Result<(), Error> {
         match request {
             Request::AncestorInfos(main_block_hash) => {
@@ -464,16 +480,24 @@ where
                 )
                 .await
                 .map_err(error::Response::from);
-                let response = Response::AncestorInfos(res);
-                response_tx
-                    .send(response)
-                    .map_err(|_: Response| Error::SendResponseOneshot)?;
+                let response = Response::AncestorInfos(main_block_hash, res);
+                if let Some(response_tx) = response_tx {
+                    response_tx
+                        .send(response)
+                        .map_err(|_: Response| Error::SendResponseOneshot)?;
+                } else {
+                    ctxt.event_tx
+                        .unbounded_send(Event::Response(response))
+                        .map_err(|err| {
+                            Error::SendEvent(err.into_send_error())
+                        })?;
+                }
                 Ok(())
             }
         }
     }
 
-    async fn run(mut self) -> Result<(), Error> {
+    async fn run_once(&mut self) -> Result<(), Error> {
         let (best_main_tip, block_event_stream) =
             Self::subscribe_block_events(&mut self.mainchain).await?;
         if !Self::request_ancestor_infos(
@@ -513,17 +537,18 @@ where
             BlockEvent(proto::mainchain::Event),
             Request {
                 request: Request,
-                response_tx: oneshot::Sender<Response>,
+                response_tx: Option<oneshot::Sender<Response>>,
             },
         }
         let block_event_stream =
             block_event_stream.map_ok(MailboxItem::BlockEvent);
-        let request_stream = self.request_rx.map(|(request, response_tx)| {
-            Ok(MailboxItem::Request {
-                request,
-                response_tx,
-            })
-        });
+        let request_stream =
+            (&mut self.request_rx).map(|(request, response_tx)| {
+                Ok(MailboxItem::Request {
+                    request,
+                    response_tx,
+                })
+            });
         let mut mailbox_stream =
             futures::stream::select(block_event_stream, request_stream);
 
@@ -545,6 +570,7 @@ where
                         env: &self.env,
                         archive: &self.archive,
                         mainchain: &mut self.mainchain,
+                        event_tx: &mut self.event_tx,
                     };
                     let () =
                         Self::handle_request(ctxt_mut, request, response_tx)
@@ -554,6 +580,28 @@ where
         }
         Ok(())
     }
+
+    /// Run the task, and start it again after it stops. The mainchain node can
+    /// stop at any time, and the node must connect to it again.
+    async fn run(mut self) {
+        const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+
+        loop {
+            match self.run_once().await {
+                Ok(()) => {
+                    tracing::warn!("Mainchain task: the event stream closed")
+                }
+                Err(err) => tracing::error!(
+                    "Mainchain task error: {:#}",
+                    ErrorChain::new(&err)
+                ),
+            }
+            tokio::time::sleep(RECONNECT_DELAY).await;
+            tracing::info!(
+                "Mainchain task: connect to the mainchain node again"
+            );
+        }
+    }
 }
 
 /// Handle to the task to communicate with mainchain node.
@@ -561,7 +609,10 @@ where
 #[derive(Clone)]
 pub(super) struct MainchainTaskHandle {
     task: Arc<JoinHandle<()>>,
-    request_tx: mpsc::UnboundedSender<(Request, oneshot::Sender<Response>)>,
+    // send a request, and optional oneshot sender to receive the result on the
+    // corresponding oneshot receiver
+    request_tx:
+        mpsc::UnboundedSender<(Request, Option<oneshot::Sender<Response>>)>,
 }
 
 impl MainchainTaskHandle {
@@ -569,8 +620,7 @@ impl MainchainTaskHandle {
         env: sneed::Env<heed::WithoutTls>,
         archive: Archive,
         mainchain: ValidatorClient<Transport>,
-        fatal_error_tx: FatalErrorTx,
-    ) -> (Self, mpsc::UnboundedReceiver<MainchainBlockEvent>)
+    ) -> (Self, mpsc::UnboundedReceiver<Event>)
     where
         Transport: proto::Transport + Send + 'static,
         <Transport as tonic::client::GrpcService<tonic::body::Body>>::Future:
@@ -585,7 +635,7 @@ impl MainchainTaskHandle {
             request_rx,
             event_tx,
         };
-        let task = spawn(supervise("Mainchain", task.run(), fatal_error_tx));
+        let task = spawn(task.run());
         let task_handle = MainchainTaskHandle {
             task: Arc::new(task),
             request_tx,
@@ -593,7 +643,18 @@ impl MainchainTaskHandle {
         (task_handle, event_rx)
     }
 
-    /// Send a request, and receive the response on a oneshot receiver
+    /// Send a request
+    pub fn request(&self, request: Request) -> Result<(), Request> {
+        self.request_tx
+            .unbounded_send((request, None))
+            .map_err(|err| {
+                let (request, _) = err.into_inner();
+                request
+            })
+    }
+
+    /// Send a request, and receive the response on a oneshot receiver instead
+    /// of the response stream
     pub fn request_oneshot(
         &self,
         request: Request,
@@ -601,7 +662,7 @@ impl MainchainTaskHandle {
         let (oneshot_tx, oneshot_rx) = oneshot::channel();
         let () = self
             .request_tx
-            .unbounded_send((request, oneshot_tx))
+            .unbounded_send((request, Some(oneshot_tx)))
             .map_err(|err| {
                 let (request, _) = err.into_inner();
                 request
@@ -618,5 +679,130 @@ impl Drop for MainchainTaskHandle {
         if let Some(task) = Arc::get_mut(&mut self.task) {
             task.abort()
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use bitcoin::hashes::Hash as _;
+    use futures::channel::mpsc;
+
+    use super::{
+        Archive, BlockHeaderInfo, MainchainBlockEvent, MainchainTask,
+        MainchainTaskHandle, Request, ValidatorClient,
+    };
+    use crate::types::proto::mainchain::BlockInfo;
+
+    type Task = MainchainTask<tonic::transport::Channel>;
+
+    fn temp_env(
+        test_name: &str,
+    ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env<heed::WithoutTls>)> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let temp_dir = temp_dir::TempDir::with_prefix(format!(
+            "thunder-{test_name}-{}-{nanos}",
+            std::process::id()
+        ))?;
+        let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
+        opts.map_size(64 * 1024 * 1024).max_dbs(Archive::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
+        Ok((temp_dir, env))
+    }
+
+    fn main_header_info(height: u32) -> BlockHeaderInfo {
+        let block_hash = |height: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = 0xff;
+            bytes[1..5].copy_from_slice(&height.to_le_bytes());
+            bitcoin::BlockHash::from_byte_array(bytes)
+        };
+        BlockHeaderInfo {
+            block_hash: block_hash(height),
+            prev_block_hash: if height == 0 {
+                bitcoin::BlockHash::all_zeros()
+            } else {
+                block_hash(height - 1)
+            },
+            height,
+            work: bitcoin::Work::from_le_bytes([1; 32]),
+        }
+    }
+
+    /// A disconnect must return the mainchain tip to the parent of the block
+    /// it removes, so that the same block connects again.
+    #[test]
+    fn a_disconnect_returns_the_tip_to_the_parent() -> anyhow::Result<()> {
+        let (_temp_dir, env) = temp_env("disconnect-main-tip")?;
+        let archive = Archive::new(&env)?;
+        let (mut event_tx, _event_rx) = mpsc::unbounded();
+        let connect = |height: u32| MainchainBlockEvent::ConnectBlock {
+            header_info: main_header_info(height),
+            block_info: BlockInfo {
+                bmm_commitment: None,
+                events: Vec::new(),
+            },
+        };
+
+        for height in 0..2 {
+            let () = Task::handle_block_event(
+                &env,
+                &archive,
+                &mut event_tx,
+                connect(height),
+            )?;
+        }
+        let () = Task::handle_block_event(
+            &env,
+            &archive,
+            &mut event_tx,
+            MainchainBlockEvent::DisconnectBlock {
+                block_hash: main_header_info(1).block_hash,
+            },
+        )?;
+        {
+            let rotxn = env.read_txn()?;
+            let tip = archive.side_tips().get_mainchain_tip(&rotxn)?;
+            anyhow::ensure!(
+                tip.tip_info.map(|info| info.block_hash)
+                    == Some(main_header_info(0).block_hash),
+                "the disconnect left the tip at the block it removed"
+            );
+        }
+        // The block connects again, which it cannot do while the tip holds it.
+        let () = Task::handle_block_event(
+            &env,
+            &archive,
+            &mut event_tx,
+            connect(1),
+        )?;
+        Ok(())
+    }
+
+    /// The mainchain node can go away, and the task must take a request after
+    /// it does. A task that stops for good closes the request channel.
+    #[tokio::test]
+    async fn the_task_takes_a_request_after_the_mainchain_node_fails()
+    -> anyhow::Result<()> {
+        let (_temp_dir, env) = temp_env("mainchain-task-restart")?;
+        let archive = Archive::new(&env)?;
+        // Port 1 accepts nothing, so every call to the validator service fails.
+        let transport = tonic::transport::channel::Channel::from_static(
+            "http://127.0.0.1:1",
+        )
+        .connect_lazy();
+        let (task_handle, _event_rx) = MainchainTaskHandle::new(
+            env,
+            archive,
+            ValidatorClient::new(transport),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let request = Request::AncestorInfos(bitcoin::BlockHash::all_zeros());
+        anyhow::ensure!(
+            task_handle.request(request).is_ok(),
+            "the task stopped, so it took no request"
+        );
+        Ok(())
     }
 }
