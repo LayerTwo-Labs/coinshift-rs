@@ -8,6 +8,7 @@ mod block_index;
 mod block_template;
 mod ibd;
 mod integration_test;
+mod list_mempool;
 mod mainchain_tls;
 mod setup;
 mod unknown_withdrawal;

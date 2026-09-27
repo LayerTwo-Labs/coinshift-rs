@@ -28,9 +28,8 @@ pub mod node {
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
     use thunder_types::{
-        Address, Authorization, Authorized, Block, BlockHash, BlockIndex,
-        BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body, Header, InPoint,
-        M6id, MempoolTx, MerkleRoot, OutPoint, Output, OutputContent,
+        Address, Authorization, Authorized, Block, BlockHash, Body, Header,
+        InPoint, M6id, MerkleRoot, OutPoint, Output, OutputContent,
         PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
         WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
@@ -158,7 +157,7 @@ pub mod node {
             use serde::Serialize;
             use thunder_types::{
                 Address, Authorization, Block, BlockHash, Body, Coinbase,
-                CoinbaseTxid, Header, M6id, MerkleRoot, Output, OutputContent,
+                CoinbaseTxid, Header, MerkleRoot, Output, OutputContent,
                 Transaction, Txid, transaction::Outputs,
             };
             use typewit::const_marker::Bool;
@@ -194,7 +193,7 @@ pub mod node {
             /// manually
             #[open_api(ref_schemas[
                 Address, Authorization, Block, BlockHash, BlockVerbose, Body,
-                BodyVerbose, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
+                BodyVerbose, Coinbase, CoinbaseTxid, Header, MerkleRoot,
                 Output, OutputContent, Outputs, Transaction,
                 TransactionVerbose, Txid, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
@@ -254,6 +253,16 @@ pub mod node {
         pub block_hash: Option<BlockHash>,
     }
 
+    /// One transaction the mempool holds
+    #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+    pub struct MempoolTx {
+        /// Blake3 over the canonical encoding
+        pub txid: Txid,
+        /// Canonical size in bytes
+        pub size: u64,
+        pub tx: Transaction,
+    }
+
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
     pub struct GetWithdrawalBundleResponse {
         pub info: WithdrawalBundleInfo,
@@ -263,8 +272,7 @@ pub mod node {
     #[open_api(
         merge_apis[get_block::RpcDoc],
         ref_schemas[
-            Address, Authorization, BlockHash, BlockIndexOutput,
-            BlockIndexSpend, BlockIndexTx, Body, Header, InPoint, M6id,
+            Address, Authorization, BlockHash, Body, Header, InPoint, M6id,
             MerkleRoot, OutPoint, Output, OutputContent, PeerConnectionStatus,
             SpentOutput, Transaction, Txid, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
@@ -310,16 +318,6 @@ pub mod node {
             &self,
             height: u32,
         ) -> RpcResult<Option<thunder_types::BlockHash>>;
-
-        /// Get the txids, sizes and encodings of the transactions of a block
-        /// in the active chain, with the outputs that the block created or
-        /// spent outside its body
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "get_block_index")]
-        async fn get_block_index(
-            &self,
-            block_hash: thunder_types::BlockHash,
-        ) -> RpcResult<BlockIndex>;
 
         /// Get mainchain blocks that commit to a specified block hash
         #[open_api_method(output_schema(
@@ -387,9 +385,7 @@ pub mod node {
             &self,
         ) -> RpcResult<Option<u32>>;
 
-        /// List the transactions that the mempool holds, in no particular
-        /// order
-        #[open_api_method(output_schema(ToSchema))]
+        /// List the transactions the mempool holds, in no particular order.
         #[method(name = "list_mempool")]
         async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>>;
 
@@ -427,10 +423,8 @@ pub mod wallet {
     use serde::{Deserialize, Serialize};
     use thunder_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Coinbase,
-        CoinbaseTxid, Header, M6id, MerkleRoot, OutPoint, Output,
-        OutputContent, PointedOutput, Transaction, Txid,
-        transaction::Outputs,
-        wallet::{Balance, TransferDests},
+        Header, MerkleRoot, OutPoint, Output, OutputContent, PointedOutput,
+        Transaction, Txid, transaction::Outputs, wallet::Balance,
     };
     use utoipa::ToSchema;
 
@@ -448,9 +442,9 @@ pub mod wallet {
     }
 
     #[open_api(ref_schemas[
-        Address, Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid,
-        Header, M6id, MerkleRoot, OutPoint, Output, OutputContent, Outputs,
-        Transaction, Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
+        Address, Authorization, Block, BlockHash, Body, Coinbase, Header,
+        MerkleRoot, OutPoint, Output, OutputContent, Outputs, Transaction,
+        Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
         schema::BitcoinOutPoint, schema::UtreexoNodeHash, schema::UtreexoProof,
     ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
@@ -478,15 +472,6 @@ pub mod wallet {
             &self,
             dest: Address,
             value_sats: u64,
-            fee_sats: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Create a tx that transfers funds to each address in `dests`,
-        /// which maps an address to a value in sats.
-        #[method(name = "create_transfer_many")]
-        async fn create_transfer_many(
-            &self,
-            dests: TransferDests,
             fee_sats: u64,
         ) -> RpcResult<Txid>;
 
@@ -530,7 +515,7 @@ pub mod wallet {
         #[method(name = "get_new_address")]
         async fn get_new_address(&self) -> RpcResult<Address>;
 
-        /// Get the issued wallet addresses, sorted by base58 encoding
+        /// Get wallet addresses, sorted by base58 encoding
         #[method(name = "get_wallet_addresses")]
         async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>>;
 
