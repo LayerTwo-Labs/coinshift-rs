@@ -21,6 +21,7 @@ use tracing::instrument;
 
 use crate::{
     archive::Archive,
+    mempool::MemPool,
     state::State,
     types::{
         AuthorizedTransaction, Network, VERSION, Version,
@@ -310,6 +311,7 @@ pub struct Net {
     pub(crate) batch_verification_ctxt: BatchVerificationContext,
     pub dns_resolver: Arc<TokioResolver>,
     magic_bytes: peer_message::MagicBytes,
+    mempool: MemPool,
     state: State,
     active_peers: Arc<RwLock<HashMap<SocketAddr, PeerConnectionHandle>>>,
     // None indicates that the stream has ended
@@ -428,6 +430,7 @@ impl Net {
             batch_verification_ctxt: self.batch_verification_ctxt,
             magic_bytes: self.magic_bytes,
             resolved_address: resolved_addr,
+            mempool: self.mempool.clone(),
             state: self.state.clone(),
         };
 
@@ -487,6 +490,7 @@ impl Net {
         batch_verification_ctxt: BatchVerificationContext,
         magic_bytes_override: Option<peer_message::MagicBytes>,
         network: Network,
+        mempool: MemPool,
         state: State,
         bind_addr: SocketAddr,
         add_peers: HashSet<PeerAddress>,
@@ -549,6 +553,7 @@ impl Net {
             batch_verification_ctxt,
             dns_resolver,
             magic_bytes,
+            mempool,
             state,
             active_peers,
             peer_info_tx,
@@ -642,6 +647,7 @@ impl Net {
             batch_verification_ctxt: self.batch_verification_ctxt,
             magic_bytes: self.magic_bytes,
             resolved_address: addr.into(),
+            mempool: self.mempool.clone(),
             state: self.state.clone(),
         };
         let (connection_handle, info_rx) =

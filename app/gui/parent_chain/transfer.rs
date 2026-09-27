@@ -141,11 +141,9 @@ fn create_withdrawal(
     mainchain_fee: bitcoin::Amount,
 ) -> anyhow::Result<()> {
     let accumulator = app.node.get_tip_accumulator()?;
-    let (spend_height, main_height) = app.node.get_spend_heights()?;
     let tx = app.wallet.create_withdrawal(
         &accumulator,
-        spend_height,
-        main_height,
+        app.spend_zero_conf_change,
         mainchain_address,
         amount,
         mainchain_fee,
