@@ -14,22 +14,22 @@ use tokio::sync::Mutex;
 use tonic::transport::Channel;
 
 use crate::{
-    archive::{self, Archive},
+    archive::Archive,
     mempool::{self, MemPool},
     net::{DialKnownPeersHandle, Net},
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
-        Authorized, AuthorizedTransaction, BlockHash, BlockIndexEvents,
-        BmmResult, Body, FilledTransaction, GetValue, Header, M6id, Network,
-        OutPoint, OutPointKey, Output, SpentOutput, Tip, Transaction, Txid,
+        Authorized, AuthorizedTransaction, BlockHash, BmmResult, Body,
+        FilledTransaction, GetValue, Header, M6id, Network, OutPoint,
+        OutPointKey, Output, SpentOutput, Tip, Transaction, Txid,
         WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
-        state::WithdrawalBundleInfo,
+        state::{TwoWayPegEvent, WithdrawalBundleInfo},
     },
-    util::{ErrorChain, Watchable},
+    util::Watchable,
 };
 
 pub(crate) mod error;
@@ -47,71 +47,6 @@ pub struct Config {
     pub network: Network,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
-}
-
-/// A long-running task that stopped with an error
-#[derive(Debug, thiserror::Error)]
-#[error("{task} task error: {err}")]
-pub struct TaskError {
-    pub task: &'static str,
-    /// Rendered error chain
-    pub err: String,
-}
-
-impl TaskError {
-    pub fn new<E>(task: &'static str, err: &E) -> Self
-    where
-        E: std::error::Error,
-    {
-        Self {
-            task,
-            err: format!("{:#}", crate::util::ErrorChain::new(err)),
-        }
-    }
-}
-
-/// Receives the error of any task that stops. The node makes no progress once
-/// its net or mainchain task has ended, while its RPC server keeps answering,
-/// so the owner of the process should exit on the first one.
-pub type FatalErrorTx = futures::channel::mpsc::UnboundedSender<TaskError>;
-
-/// Wrap a task that must run for the life of the node, reporting on
-/// `fatal_error_tx` however it ends: an error, a panic, or returning at all.
-/// A panic unwinds only the task, and a return leaves nothing running in its
-/// place, so both would otherwise leave the node up with a frozen tip.
-/// Aborting the spawned task, as dropping the node does, reports nothing.
-pub fn supervise<Fut, E>(
-    task: &'static str,
-    fut: Fut,
-    fatal_error_tx: FatalErrorTx,
-) -> impl Future<Output = ()> + Send + 'static
-where
-    Fut: Future<Output = Result<(), E>> + Send + 'static,
-    E: std::error::Error,
-{
-    use futures::FutureExt as _;
-    async move {
-        let err = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-            Ok(Ok(())) => TaskError {
-                task,
-                err: "exited unexpectedly".to_owned(),
-            },
-            Ok(Err(err)) => TaskError::new(task, &err),
-            Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|msg| (*msg).to_owned())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "non-string payload".to_owned());
-                TaskError {
-                    task,
-                    err: format!("panicked: {msg}"),
-                }
-            }
-        };
-        tracing::error!("{err}");
-        let _send_err: Result<(), _> = fatal_error_tx.unbounded_send(err);
-    }
 }
 
 /// Handles for spawned tasks / task sets
@@ -148,7 +83,6 @@ where
         >,
         rng: &mut R,
         runtime: &tokio::runtime::Runtime,
-        fatal_error_tx: FatalErrorTx,
     ) -> Result<Self, Error>
     where
         mainchain::ValidatorClient<MainchainTransport>: Clone,
@@ -213,7 +147,6 @@ where
                 env.clone(),
                 archive.clone(),
                 cusf_mainchain.clone(),
-                fatal_error_tx.clone(),
             );
         let batch_verification_ctxt = BatchVerificationContext::new(rng);
         let (net, peer_info_rx, dial_known_peers_handle) = Net::new(
@@ -237,9 +170,7 @@ where
             mempool.clone(),
             net.clone(),
             peer_info_rx,
-            rng,
             state.clone(),
-            fatal_error_tx,
         );
         let task_handles = TaskHandles {
             _dial_known_peers: Arc::new(dial_known_peers_handle),
@@ -267,10 +198,6 @@ where
 
     pub fn archive(&self) -> &Archive {
         &self.archive
-    }
-
-    pub fn state(&self) -> &State {
-        &self.state
     }
 
     /// Borrow the CUSF mainchain client
@@ -344,18 +271,9 @@ where
                 &rotxn,
                 &mut transaction.borrow_mut().transaction,
             )?;
-            let main_tip = self
-                .archive
-                .side_tips()
-                .get_mainchain_tip(&rotxn)
-                .map_err(archive::Error::from)?;
-            let main_tip_height = self
-                .archive
-                .get_main_height(&rotxn, main_tip.block_hash())?;
             self.state.validate_transaction(
                 &rotxn,
                 &self.batch_verification_ctxt,
-                main_tip_height,
                 transaction.borrow(),
             )?;
             self.mempool.put(&mut rotxn, transaction.borrow())?;
@@ -434,17 +352,6 @@ where
         Ok(tip)
     }
 
-    pub fn try_get_mainchain_tip_height(&self) -> Result<Option<u32>, Error> {
-        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
-        let mainchain_tip = self
-            .archive
-            .side_tips()
-            .get_mainchain_tip(&rotxn)
-            .map_err(archive::Error::from)?;
-        let height = mainchain_tip.tip_info.map(|info| info.height);
-        Ok(height)
-    }
-
     pub fn get_tip_accumulator(&self) -> Result<Accumulator, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         Ok(self.state.get_accumulator(&rotxn)?)
@@ -485,17 +392,7 @@ where
         Ok(self.archive.get_header(&txn, block_hash)?)
     }
 
-    /// Get the block hash at the specified height in the active chain,
-    /// if it exists
-    pub fn try_get_block_hash(
-        &self,
-        height: u32,
-    ) -> Result<Option<BlockHash>, Error> {
-        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
-        self.try_get_block_hash_in(&rotxn, height)
-    }
-
-    fn try_get_block_hash_in(
+    fn try_get_block_hash_at(
         &self,
         rotxn: &RoTxn,
         height: u32,
@@ -516,22 +413,30 @@ where
         }
     }
 
-    /// Get the body of a block in the active chain, with the coin movements
-    /// that the block applied outside its body
-    pub fn get_block_index(
+    /// Get the block hash at the specified height in the active chain,
+    /// if it exists
+    pub fn try_get_block_hash(
+        &self,
+        height: u32,
+    ) -> Result<Option<BlockHash>, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        self.try_get_block_hash_at(&rotxn, height)
+    }
+
+    /// Get the coin movements that a block applied outside its body, in the
+    /// order the node applied them
+    pub fn get_two_way_peg_events(
         &self,
         block_hash: BlockHash,
-    ) -> Result<(Body, BlockIndexEvents), Error> {
+    ) -> Result<Vec<TwoWayPegEvent>, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let height = self.archive.get_height(&rotxn, block_hash)?;
         // The events are keyed by height, so a block off the active chain
-        // would read the events of another block.
-        if self.try_get_block_hash_in(&rotxn, height)? != Some(block_hash) {
+        // would read another block's events.
+        if self.try_get_block_hash_at(&rotxn, height)? != Some(block_hash) {
             return Err(Error::NotInActiveChain { block_hash });
         }
-        let body = self.archive.get_body(&rotxn, block_hash)?;
-        let events = self.state.get_block_index_events(&rotxn, height)?;
-        Ok((body, events))
+        Ok(self.state.get_two_way_peg_events(&rotxn, height)?)
     }
 
     pub fn try_get_body(
@@ -597,15 +502,6 @@ where
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
         let mut spent_utxos = HashSet::new();
-        let main_tip_height = {
-            let main_tip = self
-                .archive
-                .side_tips()
-                .get_mainchain_tip(&rwtxn)
-                .map_err(archive::Error::from)?;
-            self.archive
-                .get_main_height(&rwtxn, main_tip.block_hash())?
-        };
         for transaction in transactions {
             let inputs: HashSet<_> =
                 transaction.transaction.inputs.iter().copied().collect();
@@ -620,7 +516,6 @@ where
                 .validate_transaction(
                     &rwtxn,
                     &self.batch_verification_ctxt,
-                    main_tip_height,
                     &transaction,
                 )
                 .is_err()
@@ -685,7 +580,7 @@ where
                 .map(Ok)
                 .transpose_into_fallible()
                 .find(|(block_hash, _idx)| {
-                    self.archive.is_descendant(&rotxn, *block_hash, tip)
+                    self.archive.is_descendant(&rotxn, tip, *block_hash)
                 })?
         {
             let body = self.archive.get_body(&rotxn, block_hash)?;
@@ -725,46 +620,6 @@ where
             .try_get_pending_withdrawal_bundle(&rotxn)?
             .map(|(bundle, _)| bundle);
         Ok(bundle)
-    }
-
-    /// Compute the 2WPD events that a block with the given
-    /// `prev_main_hash` built on the current tip would connect:
-    /// mainchain events in blocks after the tip's `prev_main_hash`, up
-    /// to and including `prev_main_hash`.
-    pub fn get_pending_two_way_peg_data(
-        &self,
-        prev_main_hash: bitcoin::BlockHash,
-    ) -> Result<mainchain::TwoWayPegData, Error> {
-        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
-        let tip_prev_main_hash = self
-            .state
-            .try_get_tip(&rotxn)?
-            .map(|tip| self.archive.get_header(&rotxn, tip))
-            .transpose()?
-            .map(|header| header.prev_main_hash);
-        let block_infos: Vec<_> = self
-            .archive
-            .main_ancestors(&rotxn, prev_main_hash)
-            .take_while(|ancestor| Ok(Some(*ancestor) != tip_prev_main_hash))
-            .filter_map(|ancestor| {
-                let block_info =
-                    self.archive.get_main_block_info(&rotxn, &ancestor)?;
-                if block_info.events.is_empty() {
-                    Ok(None)
-                } else {
-                    let height =
-                        self.archive.get_main_height(&rotxn, ancestor)?;
-                    let block_info = mainchain::two_way_peg_data::BlockInfo {
-                        height,
-                        inner: block_info,
-                    };
-                    Ok(Some((ancestor, block_info)))
-                }
-            })
-            .collect()?;
-        Ok(mainchain::TwoWayPegData {
-            block_info: block_infos.into_iter().rev().collect(),
-        })
     }
 
     pub fn remove_from_mempool(&self, txid: Txid) -> Result<(), Error> {
@@ -916,30 +771,14 @@ where
             if let Some(cusf_mainchain_block_producer) =
                 self.cusf_mainchain_block_producer.as_ref()
             {
-                let broadcast_res = {
+                {
                     let mut cusf_mainchain_block_producer_lock =
                         cusf_mainchain_block_producer.lock().await;
-                    cusf_mainchain_block_producer_lock
+                    let () = cusf_mainchain_block_producer_lock
                         .propose_withdrawal_bundle(bundle.tx())
-                        .await
-                };
-                // The new tip is already committed at this point, so a broadcast
-                // failure MUST NOT be reported as a rejected block.
-                // The bundle remains pending until the corresponding mainchain
-                // event is connected, so it is re-broadcast on the next block.
-                match broadcast_res {
-                    Ok(()) => {
-                        tracing::trace!(%m6id, "Proposed withdrawal bundle")
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            %m6id,
-                            "Failed to broadcast withdrawal bundle; \
-                            will retry on next block: {:#}",
-                            ErrorChain::new(&err),
-                        )
-                    }
+                        .await?;
                 }
+                tracing::trace!(%m6id, "Proposed withdrawal bundle");
             } else {
                 // Without the mainchain's block producer service there is
                 // nowhere to send the bundle, and it stays pending for every
