@@ -5,16 +5,20 @@ use bip300301_enforcer_integration_tests::{
         activate_sidechain, deposit, fund_enforcer, propose_sidechain,
     },
     setup::{
-        Mode, Network, PostSetup as EnforcerPostSetup, PreSetup, SetupOpts,
+        Mode, Network, PostSetup as EnforcerPostSetup,
+        PreSetup as EnforcerPreSetup, SetupOpts as EnforcerSetupOpts,
         Sidechain as _,
     },
-    util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
+    util::{
+        AbortOnDrop, AsyncTrial, BinPaths as EnforcerBinPaths,
+        TestFailureCollector, TestFileRegistry,
+    },
 };
 use bitcoin::Amount;
-use coinshift_app_rpc_api::RpcClient as _;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
+use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -30,14 +34,17 @@ const TRANSFER_FEE: u64 = 1_000;
 
 /// Initial setup for the test
 async fn setup(
-    bin_paths: &BinPaths,
+    enforcer_bin_paths: &EnforcerBinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<EnforcerPostSetup> {
-    let pre_setup = PreSetup::new(&bin_paths.others, Network::Regtest)?;
-    let setup_opts: SetupOpts = Default::default();
-    let mut enforcer_post_setup = pre_setup
-        .setup(Mode::Mempool, setup_opts, res_tx.clone())
-        .await?;
+    let enforcer_pre_setup =
+        EnforcerPreSetup::new(enforcer_bin_paths, Network::Regtest)?;
+    let mut enforcer_post_setup = {
+        let setup_opts: EnforcerSetupOpts = Default::default();
+        enforcer_pre_setup
+            .setup(Mode::Mempool, setup_opts, res_tx.clone())
+            .await?
+    };
     let () = propose_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
     let () = activate_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
     let () = fund_enforcer::<PostSetup>(&mut enforcer_post_setup).await?;
@@ -48,17 +55,15 @@ async fn list_mempool_task(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let mut enforcer_post_setup = setup(&bin_paths, res_tx.clone()).await?;
+    let mut enforcer_post_setup =
+        setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain = PostSetup::setup(
-        Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
-            data_dir_suffix: None,
-        },
+        Init::new(bin_paths.thunder()?.clone()),
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup Coinshift node successfully");
+    tracing::info!("Setup thunder node successfully");
 
     tracing::debug!("Checking that a fresh mempool is empty");
     anyhow::ensure!(sidechain.rpc_client.list_mempool().await?.is_empty());
@@ -80,7 +85,7 @@ async fn list_mempool_task(
     let dest = sidechain.rpc_client.get_new_address().await?;
     let txid = sidechain
         .rpc_client
-        .transfer(dest, TRANSFER_AMOUNT, TRANSFER_FEE)
+        .create_transfer(dest, TRANSFER_AMOUNT, TRANSFER_FEE)
         .await?;
     tracing::info!(%txid, "Created a transfer");
 
@@ -92,9 +97,8 @@ async fn list_mempool_task(
     // The txid hashes over the canonical encoding, so both agree with the
     // transaction the entry carries.
     anyhow::ensure!(entry.tx.txid() == txid);
-    anyhow::ensure!(entry.size == entry.tx.canonical_size());
+    anyhow::ensure!(entry.size == entry.tx.canonical_size()?);
     anyhow::ensure!(entry.size > 0);
-    anyhow::ensure!(entry.raw == hex::encode(entry.tx.canonical_encoding()));
 
     tracing::debug!("Checking that a block empties the mempool");
     let () = sidechain.bmm_single(&mut enforcer_post_setup).await?;

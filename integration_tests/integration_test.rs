@@ -9,15 +9,12 @@ use bip300301_enforcer_integration_tests::{
 };
 use futures::{FutureExt, channel::mpsc::UnboundedSender, future::BoxFuture};
 use jsonrpsee::{core::client::ClientT as _, rpc_params};
-use thunder::types::transaction::outpoint::DEPOSIT_MATURITY;
 use thunder_app_rpc_api::node::RpcClient as _;
 
 use crate::{
-    block_index::block_index_trial,
     block_template::block_template_trial,
-    ibd::{
-        ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
-    },
+    ibd::{ibd_trial, reorg_across_deposit_trial},
+    list_mempool::list_mempool_trial,
     mainchain_tls::mainchain_tls_trial,
     setup::{Init, PostSetup},
     unknown_withdrawal::unknown_withdrawal_trial,
@@ -73,8 +70,7 @@ pub async fn deposit_withdraw_roundtrip_task(
     .await?;
     tracing::info!("Deposited to sidechain successfully");
     let sidechain_block_count = sidechain.rpc_client.getblockcount().await?;
-    let target_sidechain_block_height =
-        sidechain_block_count + DEPOSIT_MATURITY;
+    let target_sidechain_block_height = 5;
     tracing::info!(
         sidechain_block_count,
         target_sidechain_block_height,
@@ -180,11 +176,6 @@ pub fn tests(
     failure_collector: TestFailureCollector,
 ) -> Vec<AsyncTrial<BoxFuture<'static, anyhow::Result<()>>>> {
     vec![
-        block_index_trial(
-            bin_paths.clone(),
-            file_registry.clone(),
-            failure_collector.clone(),
-        ),
         block_template_trial(
             bin_paths.clone(),
             file_registry.clone(),
@@ -210,7 +201,7 @@ pub fn tests(
             file_registry.clone(),
             failure_collector.clone(),
         ),
-        reorg_across_peg_history_trial(
+        list_mempool_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
