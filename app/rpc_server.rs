@@ -7,10 +7,9 @@ use jsonrpsee::{
     types::ErrorObject,
 };
 use thunder::types::{
-    Address, Block, BlockIndex, BlockIndexTx, M6id, MempoolTx, PointedOutput,
-    SpentOutput, Txid, WithdrawalBundle,
+    Address, Block, M6id, PointedOutput, SpentOutput, Txid, WithdrawalBundle,
     net::{Peer, PeerAddress},
-    wallet::{Balance, TransferDests},
+    wallet::Balance,
 };
 use thunder_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
 use tower_http::{
@@ -219,24 +218,6 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         self.app.node.try_get_block_hash(height).map_err(custom_err)
     }
 
-    async fn get_block_index(
-        &self,
-        block_hash: thunder::types::BlockHash,
-    ) -> RpcResult<BlockIndex> {
-        let (body, events) = self
-            .app
-            .node
-            .get_block_index(block_hash)
-            .map_err(custom_err)?;
-        let txs = body
-            .transactions
-            .iter()
-            .map(BlockIndexTx::new)
-            .collect::<Result<_, _>>()
-            .map_err(custom_err)?;
-        Ok(BlockIndex::new(txs, events))
-    }
-
     async fn get_best_sidechain_block_hash(
         &self,
     ) -> RpcResult<Option<thunder::types::BlockHash>> {
@@ -300,16 +281,6 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(res)
     }
 
-    async fn get_two_way_peg_events(
-        &self,
-        block_hash: thunder::types::BlockHash,
-    ) -> RpcResult<Vec<thunder::types::state::TwoWayPegEvent>> {
-        self.app
-            .node
-            .get_two_way_peg_events(block_hash)
-            .map_err(custom_err)
-    }
-
     async fn get_utxos(
         &self,
         addresses: HashSet<Address>,
@@ -361,32 +332,9 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(height)
     }
 
-    async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>> {
-        let txs = self.app.node.get_all_transactions().map_err(custom_err)?;
-        txs.into_iter()
-            .map(|authorized| MempoolTx::new(authorized.transaction))
-            .collect::<Result<_, _>>()
-            .map_err(custom_err)
-    }
-
     async fn list_peers(&self) -> RpcResult<Vec<Peer>> {
         let peers = self.app.node.get_active_peers();
         Ok(peers)
-    }
-
-    async fn list_mempool(&self) -> RpcResult<Vec<rpc_api::node::MempoolTx>> {
-        let txs = self.app.node.get_all_transactions().map_err(custom_err)?;
-        txs.into_iter()
-            .map(|authorized| {
-                let tx = authorized.transaction;
-                let size = tx.canonical_size().map_err(custom_err)?;
-                Ok(rpc_api::node::MempoolTx {
-                    txid: tx.txid(),
-                    size,
-                    tx,
-                })
-            })
-            .collect()
     }
 
     async fn list_utxos(&self) -> RpcResult<Vec<PointedOutput>> {
@@ -428,11 +376,9 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
 #[async_trait]
 impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     async fn balance(&self) -> RpcResult<Balance> {
-        let (spend_height, main_height) =
-            self.app.node.get_spend_heights().map_err(custom_err)?;
         self.app
             .wallet
-            .get_balance(spend_height, main_height)
+            .get_balance(self.app.spend_zero_conf_change)
             .map_err(custom_err)
     }
 
@@ -463,49 +409,14 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     ) -> RpcResult<Txid> {
         let accumulator =
             self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let (spend_height, main_height) =
-            self.app.node.get_spend_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet
             .create_transaction(
                 &accumulator,
-                spend_height,
-                main_height,
+                self.app.spend_zero_conf_change,
                 dest,
                 Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn create_transfer_many(
-        &self,
-        dests: TransferDests,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let dests = dests
-            .0
-            .into_iter()
-            .map(|(address, value_sats)| {
-                (address, Amount::from_sat(value_sats))
-            })
-            .collect();
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let (spend_height, main_height) =
-            self.app.node.get_spend_heights().map_err(custom_err)?;
-        let tx = self
-            .app
-            .wallet
-            .create_transaction_many(
-                spend_height,
-                main_height,
-                &accumulator,
-                &dests,
                 Amount::from_sat(fee_sats),
             )
             .map_err(custom_err)?;
@@ -523,15 +434,12 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     ) -> RpcResult<Txid> {
         let accumulator =
             self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let (spend_height, main_height) =
-            self.app.node.get_spend_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet
             .create_withdrawal(
                 &accumulator,
-                spend_height,
-                main_height,
+                self.app.spend_zero_conf_change,
                 mainchain_address,
                 Amount::from_sat(amount_sats),
                 Amount::from_sat(mainchain_fee_sats),
@@ -588,14 +496,29 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     }
 
     async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>> {
-        let mut res =
-            self.app.wallet.get_issued_addresses().map_err(custom_err)?;
+        let addrs = self.app.wallet.get_addresses().map_err(custom_err)?;
+        let mut res: Vec<_> = addrs.into_iter().collect();
         res.sort_by_key(|addr| addr.as_base58());
         Ok(res)
     }
 
     async fn get_wallet_utxos(&self) -> RpcResult<Vec<PointedOutput>> {
         let utxos = self.app.wallet.get_utxos().map_err(custom_err)?;
+        let utxos = utxos
+            .into_iter()
+            .map(|(outpoint, output)| PointedOutput { outpoint, output })
+            .collect();
+        Ok(utxos)
+    }
+
+    async fn get_unconfirmed_wallet_utxos(
+        &self,
+    ) -> RpcResult<Vec<PointedOutput>> {
+        let utxos = self
+            .app
+            .wallet
+            .get_unconfirmed_utxos()
+            .map_err(custom_err)?;
         let utxos = utxos
             .into_iter()
             .map(|(outpoint, output)| PointedOutput { outpoint, output })

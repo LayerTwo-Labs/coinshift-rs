@@ -18,7 +18,7 @@ use bip300301_enforcer_integration_tests::{
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use thunder::types::transaction::outpoint::{DEPOSIT_MATURITY, OutPoint};
+use thunder::types::OutPoint;
 use thunder_app_rpc_api::node::RpcClient as _;
 use tokio::time::sleep;
 use tracing::Instrument as _;
@@ -62,8 +62,9 @@ async fn unknown_withdrawal_task(
         setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain_withdrawer = PostSetup::setup(
         Init {
+            thunder_app: bin_paths.thunder()?.clone(),
             data_dir_suffix: Some("withdrawer".to_owned()),
-            ..Init::new(bin_paths.thunder()?.clone())
+            extra_args: Vec::new(),
         },
         &enforcer_post_setup,
         res_tx.clone(),
@@ -81,9 +82,6 @@ async fn unknown_withdrawal_task(
     )
     .await?;
     tracing::info!("Deposited to sidechain successfully");
-    let () = sidechain_withdrawer
-        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
-        .await?;
     let () = withdraw_succeed(
         &mut enforcer_post_setup,
         &mut sidechain_withdrawer,
@@ -96,8 +94,9 @@ async fn unknown_withdrawal_task(
     // New sidechain node, starting from scratch
     let mut sidechain_successor = PostSetup::setup(
         Init {
+            thunder_app: bin_paths.thunder()?.clone(),
             data_dir_suffix: Some("successor".to_owned()),
-            ..Init::new(bin_paths.thunder()?.clone())
+            extra_args: Vec::new(),
         },
         &enforcer_post_setup,
         res_tx,

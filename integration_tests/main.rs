@@ -11,6 +11,7 @@ mod integration_test;
 mod list_mempool;
 mod mainchain_tls;
 mod setup;
+mod spend_unconfirmed;
 mod unknown_withdrawal;
 mod util;
 

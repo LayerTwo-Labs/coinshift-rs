@@ -52,7 +52,11 @@ async fn block_template_task(
     let mut enforcer_post_setup =
         setup(&bin_paths.others, res_tx.clone()).await?;
     let sidechain = PostSetup::setup(
-        Init::new(bin_paths.thunder()?.clone()),
+        Init {
+            thunder_app: bin_paths.thunder()?.clone(),
+            data_dir_suffix: None,
+            extra_args: Vec::new(),
+        },
         &enforcer_post_setup,
         res_tx,
     )
