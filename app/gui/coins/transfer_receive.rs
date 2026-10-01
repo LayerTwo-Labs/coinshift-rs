@@ -1,5 +1,5 @@
-use coinshift::types::Address;
 use eframe::egui::{self, Button};
+use thunder::types::Address;
 
 use crate::{app::App, gui::util::UiExt};
 
@@ -17,12 +17,16 @@ fn create_transfer(
     fee: bitcoin::Amount,
 ) -> anyhow::Result<()> {
     let accumulator = app.node.get_tip_accumulator()?;
+    let spend_height =
+        app.node.try_get_height()?.map_or(0, |height| height + 1);
+    let main_height = app.node.try_get_mainchain_tip_height()?.unwrap_or(0);
     let tx = app.wallet.create_transaction(
         &accumulator,
+        spend_height,
+        main_height,
         dest,
         amount,
         fee,
-        |outpoint| app.is_output_locked_to_swap(outpoint),
     )?;
     app.sign_and_send(tx)?;
     Ok(())
