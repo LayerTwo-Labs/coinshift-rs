@@ -19,6 +19,7 @@ mod cli;
 mod gui;
 mod line_buffer;
 mod path_prefix;
+mod rpc_auth;
 mod rpc_server;
 mod util;
 
@@ -261,6 +262,7 @@ fn main() -> anyhow::Result<()> {
     let (fatal_error_tx, mut fatal_error_rx) =
         futures::channel::mpsc::unbounded();
 
+    let rpc_cookie_path = rpc_auth::cookie_path(&config.datadir);
     let app_config = app::Config {
         add_peers: config.add_peers,
         datadir: config.datadir,
@@ -294,6 +296,7 @@ fn main() -> anyhow::Result<()> {
                         app,
                         config.private_rpc_addr,
                         config.rpc_addr,
+                        rpc_cookie_path,
                     )
                     .await
                     {
