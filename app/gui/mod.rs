@@ -13,7 +13,7 @@ use crate::{
     EguiAppConfig,
     app::{self, App},
     line_buffer::LineBuffer,
-    rpc_server,
+    rpc_auth, rpc_server,
     util::PromiseStream,
 };
 
@@ -282,7 +282,11 @@ impl EguiApp {
         cc.egui_ctx.set_fonts(FONT_DEFINITIONS.clone());
         let bottom_panel = BottomPanel::new(app.clone());
         let coins = Coins::new(app.as_ref());
-        let console_logs = ConsoleLogs::new(logs_capture, rpc_addr);
+        let console_logs = ConsoleLogs::new(
+            logs_capture,
+            rpc_addr,
+            rpc_auth::cookie_path(&config.app_config.datadir),
+        );
         let swap_parent_chain =
             ParentChainType::for_network(config.app_config.network);
         let l1_config = L1Config::new(&cc.egui_ctx, swap_parent_chain);
@@ -357,6 +361,9 @@ impl eframe::App for EguiApp {
                                     let private_rpc_addr =
                                         self.config.private_rpc_addr;
                                     let rpc_addr = self.config.rpc_addr;
+                                    let rpc_cookie_path = rpc_auth::cookie_path(
+                                        &self.config.app_config.datadir,
+                                    );
                                     app.runtime.spawn(async move {
                                         tracing::info!(
                                             "starting RPC server at `{}`",
@@ -367,6 +374,7 @@ impl eframe::App for EguiApp {
                                                 app_for_rpc,
                                                 private_rpc_addr,
                                                 rpc_addr,
+                                                rpc_cookie_path,
                                             )
                                             .await
                                         {

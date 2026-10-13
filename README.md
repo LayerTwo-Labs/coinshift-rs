@@ -68,6 +68,8 @@ cargo run --bin coinshift_app_cli -- --rpc-url http://localhost:6016 balance
 
 The CLI talks to the Coinshift RPC server (default `http://localhost:6015`). Use `--rpc-url` to override. Run `cargo run --bin coinshift_app_cli <command> --help` for per-command help.
 
+The node writes an RPC token to `.cookie` in its datadir. The CLI reads the token from the default datadir. For another datadir, use `--rpc-cookie-file <path>`. The methods of the public RPC server work without the token.
+
 ### Wallet / seed
 
 | Command | Description |

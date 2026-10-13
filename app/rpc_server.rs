@@ -1,4 +1,4 @@
-use std::{collections::HashSet, net::SocketAddr};
+use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 
 use bitcoin::Amount;
 use coinshift::{
@@ -27,7 +27,7 @@ use tower_http::{
     trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
 };
 
-use crate::app::App;
+use crate::{app::App, rpc_auth};
 
 fn custom_err_msg(err_msg: impl Into<String>) -> ErrorObject<'static> {
     ErrorObject::owned(-1, err_msg.into(), Option::<()>::None)
@@ -955,8 +955,11 @@ pub async fn run_server(
     app: App,
     private_rpc_addr: SocketAddr,
     rpc_addr: SocketAddr,
+    rpc_cookie_path: PathBuf,
 ) -> anyhow::Result<ServerAddesses> {
     const REQUEST_ID_HEADER: &str = "x-request-id";
+
+    let rpc_token = rpc_auth::load_or_create_cookie(&rpc_cookie_path)?;
 
     // Ordering here matters! Order here is from official docs on request IDs tracings
     // https://docs.rs/tower-http/latest/tower_http/request_id/index.html#using-trace
@@ -1004,10 +1007,31 @@ pub async fn run_server(
         Ok(tower::ServiceBuilder::new()
             .layer(tracer())
             .layer(loopback_host_filter(addr)?)
+            .layer(rpc_auth::BearerAuthLayer::new(&rpc_token))
             .layer(CorsLayer::permissive()))
     };
-    let rpc_middleware =
-        || RpcServiceBuilder::new().layer(RedactingLoggerLayer::new(1024));
+    let public_module = {
+        let rpc_server_impl = RpcServerImpl::<false> { app: app.clone() };
+        let mut rpc_module =
+            rpc_api::open_api::RpcServer::into_rpc(rpc_server_impl.clone());
+        rpc_module.merge(
+            rpc_api::node::get_block::untyped::RpcServer::into_rpc(
+                rpc_server_impl.clone(),
+            ),
+        )?;
+        rpc_module
+            .merge(rpc_api::node::RpcServer::into_rpc(rpc_server_impl))?;
+        rpc_module
+    };
+    let require_auth = rpc_auth::RequireAuthLayer::new(
+        &rpc_cookie_path,
+        public_module.method_names(),
+    );
+    let rpc_middleware = || {
+        RpcServiceBuilder::new()
+            .layer(RedactingLoggerLayer::new(1024))
+            .layer(require_auth.clone())
+    };
 
     let server = Server::builder()
         .set_http_middleware(http_middleware(rpc_addr)?)
@@ -1024,19 +1048,7 @@ pub async fn run_server(
             .await?;
         let private_rpc_server_addr = private_rpc_server.local_addr()?;
 
-        let rpc_server_handle = {
-            let rpc_server_impl = RpcServerImpl::<false> { app: app.clone() };
-            let mut rpc_module =
-                rpc_api::open_api::RpcServer::into_rpc(rpc_server_impl.clone());
-            rpc_module.merge(
-                rpc_api::node::get_block::untyped::RpcServer::into_rpc(
-                    rpc_server_impl.clone(),
-                ),
-            )?;
-            rpc_module
-                .merge(rpc_api::node::RpcServer::into_rpc(rpc_server_impl))?;
-            server.start(rpc_module)
-        };
+        let rpc_server_handle = server.start(public_module);
         let private_only_rpc_server_handle = {
             let rpc_server_impl = RpcServerImpl::<true> { app };
             let mut rpc_module = rpc_api::open_api::RpcServer::into_rpc(
