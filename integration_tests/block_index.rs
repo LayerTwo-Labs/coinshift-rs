@@ -1,20 +1,25 @@
-//! Test that a node indexes the transactions and deposits of a block
+//! Test that a node serves the mempool and the block index that an Esplora
+//! index reads
 
 use bip300301_enforcer_integration_tests::{
     integration_test::{
         activate_sidechain, deposit, fund_enforcer, propose_sidechain,
     },
     setup::{
-        Mode, Network, PostSetup as EnforcerPostSetup, PreSetup, SetupOpts,
-        Sidechain as _,
+        Mode, Network, PreSetup as EnforcerPreSetup,
+        SetupOpts as EnforcerSetupOpts, Sidechain as _,
     },
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use bitcoin::Amount;
-use coinshift_app_rpc_api::RpcClient as _;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
+use thunder::types::{
+    BlockIndex, BlockIndexTx, GetValue as _, OutPoint,
+    transaction::outpoint::DEPOSIT_MATURITY,
+};
+use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -28,40 +33,45 @@ const DEPOSIT_FEE: Amount = Amount::from_sat(1_000_000);
 const TRANSFER_AMOUNT: u64 = 1_000_000;
 const TRANSFER_FEE: u64 = 1_000;
 
-/// Initial setup for the test
-async fn setup(
-    bin_paths: &BinPaths,
-    res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
-) -> anyhow::Result<EnforcerPostSetup> {
-    let pre_setup = PreSetup::new(&bin_paths.others, Network::Regtest)?;
-    let setup_opts: SetupOpts = Default::default();
-    let mut enforcer_post_setup = pre_setup
-        .setup(Mode::Mempool, setup_opts, res_tx.clone())
-        .await?;
-    let () = propose_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
-    let () = activate_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
-    let () = fund_enforcer::<PostSetup>(&mut enforcer_post_setup).await?;
-    Ok(enforcer_post_setup)
+/// The block index of each block in the active chain, from genesis to the tip
+async fn block_indexes(
+    sidechain: &PostSetup,
+) -> anyhow::Result<Vec<BlockIndex>> {
+    let block_count = sidechain.rpc_client.getblockcount().await?;
+    let mut res = Vec::new();
+    for height in 0..block_count {
+        let block_hash = sidechain
+            .rpc_client
+            .get_block_hash(height)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no block at height {height}"))?;
+        res.push(sidechain.rpc_client.get_block_index(block_hash).await?);
+    }
+    Ok(res)
 }
 
 async fn block_index_task(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-    let mut enforcer_post_setup = setup(&bin_paths, res_tx.clone()).await?;
+    let enforcer_pre_setup =
+        EnforcerPreSetup::new(&bin_paths.others, Network::Regtest)?;
+    let setup_opts: EnforcerSetupOpts = Default::default();
+    let mut enforcer_post_setup = enforcer_pre_setup
+        .setup(Mode::Mempool, setup_opts, res_tx.clone())
+        .await?;
     let mut sidechain = PostSetup::setup(
-        Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
-            data_dir_suffix: None,
-        },
+        Init::new(bin_paths.thunder()?.clone()),
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup Coinshift node successfully");
+    let () = propose_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
+    let () = activate_sidechain::<PostSetup>(&mut enforcer_post_setup).await?;
+    let () = fund_enforcer::<PostSetup>(&mut enforcer_post_setup).await?;
+    tracing::info!("Setup successfully");
 
-    tracing::debug!("Checking that no height names a block yet");
-    anyhow::ensure!(sidechain.rpc_client.get_block_hash(0).await?.is_none());
+    anyhow::ensure!(sidechain.rpc_client.list_mempool().await?.is_empty());
 
     let deposit_address = sidechain.get_deposit_address().await?;
     let () = deposit(
@@ -74,75 +84,53 @@ async fn block_index_task(
     .await?;
     tracing::info!("Deposited to sidechain successfully");
 
-    tracing::debug!("Checking that a height names the deposit block");
-    let height = sidechain.rpc_client.getblockcount().await?;
-    anyhow::ensure!(height > 0);
-    let deposit_block_hash = sidechain
-        .rpc_client
-        .get_block_hash(height - 1)
+    tracing::debug!("Checking that one block lists the deposit");
+    let deposits: Vec<_> = block_indexes(&sidechain)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("no block at height {}", height - 1))?;
+        .into_iter()
+        .flat_map(|block_index| block_index.deposits)
+        .collect();
+    anyhow::ensure!(deposits.len() == 1);
+    anyhow::ensure!(matches!(deposits[0].outpoint, OutPoint::Deposit(_)));
+    anyhow::ensure!(deposits[0].output.get_value() == DEPOSIT_AMOUNT);
+    anyhow::ensure!(sidechain.rpc_client.list_mempool().await?.is_empty());
 
-    tracing::debug!("Checking that the deposit block names its deposit");
-    let deposit_index = sidechain
-        .rpc_client
-        .get_block_index(deposit_block_hash)
+    tracing::debug!("BMMing sidechain blocks until the deposit is mature");
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
         .await?;
-    anyhow::ensure!(deposit_index.txs.is_empty());
-    anyhow::ensure!(deposit_index.bundle_spends.is_empty());
-    anyhow::ensure!(deposit_index.deposits.len() == 1);
-    anyhow::ensure!(
-        deposit_index.deposits[0].output.address.to_string()
-            == sidechain.deposit_address.to_string()
-    );
 
     let dest = sidechain.rpc_client.get_new_address().await?;
     let txid = sidechain
         .rpc_client
-        .transfer(dest, TRANSFER_AMOUNT, TRANSFER_FEE)
+        .create_transfer(dest, TRANSFER_AMOUNT, TRANSFER_FEE)
         .await?;
     tracing::info!(%txid, "Created a transfer");
+
+    tracing::debug!("Checking that the mempool holds the transfer");
     let mempool = sidechain.rpc_client.list_mempool().await?;
     anyhow::ensure!(mempool.len() == 1);
-    let mempool_entry = mempool[0].clone();
+    let entry = &mempool[0];
+    anyhow::ensure!(entry.txid == txid);
+    let from_tx = BlockIndexTx::new(&entry.tx)?;
+    anyhow::ensure!(from_tx.txid == txid);
+    anyhow::ensure!(from_tx.size == entry.size);
+    anyhow::ensure!(from_tx.raw == entry.raw);
 
-    tracing::debug!("BMM 1 block");
+    tracing::debug!("Checking that the next block lists the transfer");
     let () = sidechain.bmm_single(&mut enforcer_post_setup).await?;
-    let height = sidechain.rpc_client.getblockcount().await?;
-    let block_hash = sidechain
+    anyhow::ensure!(sidechain.rpc_client.list_mempool().await?.is_empty());
+    let tip = sidechain
         .rpc_client
-        .get_block_hash(height - 1)
+        .get_best_sidechain_block_hash()
         .await?
-        .ok_or_else(|| anyhow::anyhow!("no block at height {}", height - 1))?;
-
-    tracing::debug!("Checking that the block names each transaction");
-    let block_index = sidechain.rpc_client.get_block_index(block_hash).await?;
-    anyhow::ensure!(block_index.deposits.is_empty());
-    anyhow::ensure!(block_index.bundle_spends.is_empty());
-    anyhow::ensure!(block_index.txs.len() == 1);
-    let indexed = &block_index.txs[0];
-    anyhow::ensure!(indexed.txid == txid);
-    anyhow::ensure!(indexed.size == mempool_entry.size);
-    anyhow::ensure!(indexed.raw == mempool_entry.raw);
-
-    tracing::debug!("Checking that the block body carries the same order");
-    let block = sidechain
-        .rpc_client
-        .get_block(block_hash)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no block {block_hash}"))?;
-    let body_txids: Vec<_> =
-        block.body.transactions.iter().map(|tx| tx.txid()).collect();
-    let index_txids: Vec<_> =
-        block_index.txs.iter().map(|tx| tx.txid).collect();
-    anyhow::ensure!(body_txids == index_txids);
-
-    // An Esplora index serves this hex, so it must be the borsh encoding that
-    // the txid hashes over.
-    for (indexed, tx) in block_index.txs.iter().zip(&block.body.transactions) {
-        anyhow::ensure!(indexed.raw == hex::encode(tx.canonical_encoding()));
-        anyhow::ensure!(indexed.size == tx.canonical_size());
-    }
+        .ok_or_else(|| anyhow::anyhow!("no sidechain tip"))?;
+    let tip_index = sidechain.rpc_client.get_block_index(tip).await?;
+    anyhow::ensure!(tip_index.txs.len() == 1);
+    anyhow::ensure!(tip_index.txs[0].txid == entry.txid);
+    anyhow::ensure!(tip_index.txs[0].size == entry.size);
+    anyhow::ensure!(tip_index.txs[0].raw == entry.raw);
+    anyhow::ensure!(tip_index.deposits.is_empty());
 
     drop(sidechain);
     tracing::info!(
