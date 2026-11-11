@@ -9,7 +9,7 @@ use std::{
 use bitcoin::amount::CheckedSum;
 use fallible_iterator::{FallibleIterator, IteratorExt};
 use futures::Stream;
-use sneed::{DbError, Env, EnvError, RwTxnError};
+use sneed::{DbError, Env, EnvError, RoTxn, RwTxnError};
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
 
@@ -20,10 +20,10 @@ use crate::{
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
-        Authorized, AuthorizedTransaction, BlockHash, BmmResult, Body,
-        FilledTransaction, GetValue, Header, M6id, Network,
-        NonZeroBitcoinBlockHash, OutPoint, OutPointKey, Output, SpentOutput,
-        Tip, Transaction, Txid, WithdrawalBundle, WithdrawalBundleStatus,
+        Authorized, AuthorizedTransaction, BlockHash, BlockIndexEvents,
+        BmmResult, Body, FilledTransaction, GetValue, Header, M6id, Network,
+        OutPoint, OutPointKey, Output, SpentOutput, Tip, Transaction, Txid,
+        WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
@@ -38,7 +38,6 @@ mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
 use net_task::NetTaskHandle;
-mod reorg;
 
 #[derive(Debug)]
 pub struct Config {
@@ -233,6 +232,7 @@ where
             runtime,
             env.clone(),
             archive.clone(),
+            mainchain_task_handle.clone(),
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
@@ -306,7 +306,7 @@ where
         // re-org if necessary
         if in_active_chain {
             while self.state.try_get_tip(&rwtxn)? != header.prev_side_hash {
-                reorg::disconnect_tip(
+                net_task::disconnect_tip_(
                     &mut rwtxn,
                     &self.archive,
                     &self.mempool,
@@ -445,15 +445,6 @@ where
         Ok(height)
     }
 
-    /// Next sidechain block height and mainchain tip height, the heights at
-    /// which wallet coins are checked for maturity.
-    pub fn get_spend_heights(&self) -> Result<(u32, u32), Error> {
-        let spend_height =
-            self.try_get_height()?.map_or(0, |height| height + 1);
-        let main_height = self.try_get_mainchain_tip_height()?.unwrap_or(0);
-        Ok((spend_height, main_height))
-    }
-
     pub fn get_tip_accumulator(&self) -> Result<Accumulator, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         Ok(self.state.get_accumulator(&rotxn)?)
@@ -501,20 +492,46 @@ where
         height: u32,
     ) -> Result<Option<BlockHash>, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
-        let Some(tip) = self.state.try_get_tip(&rotxn)? else {
+        self.try_get_block_hash_in(&rotxn, height)
+    }
+
+    fn try_get_block_hash_in(
+        &self,
+        rotxn: &RoTxn,
+        height: u32,
+    ) -> Result<Option<BlockHash>, Error> {
+        let Some(tip) = self.state.try_get_tip(rotxn)? else {
             return Ok(None);
         };
-        let Some(tip_height) = self.state.try_get_height(&rotxn)? else {
+        let Some(tip_height) = self.state.try_get_height(rotxn)? else {
             return Ok(None);
         };
         if tip_height >= height {
             self.archive
-                .ancestors(&rotxn, tip)
+                .ancestors(rotxn, tip)
                 .nth((tip_height - height) as usize)
                 .map_err(Error::from)
         } else {
             Ok(None)
         }
+    }
+
+    /// Get the body of a block in the active chain, with the coin movements
+    /// that the block applied outside its body
+    pub fn get_block_index(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<(Body, BlockIndexEvents), Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let height = self.archive.get_height(&rotxn, block_hash)?;
+        // The events are keyed by height, so a block off the active chain
+        // would read the events of another block.
+        if self.try_get_block_hash_in(&rotxn, height)? != Some(block_hash) {
+            return Err(Error::NotInActiveChain { block_hash });
+        }
+        let body = self.archive.get_body(&rotxn, block_hash)?;
+        let events = self.state.get_block_index_events(&rotxn, height)?;
+        Ok((body, events))
     }
 
     pub fn try_get_body(
@@ -536,7 +553,7 @@ where
     ) -> Result<bitcoin::BlockHash, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let hash = self.archive.get_best_main_verification(&rotxn, hash)?;
-        Ok(hash.get())
+        Ok(hash)
     }
 
     pub fn get_bmm_inclusions(
@@ -549,7 +566,7 @@ where
             .get_bmm_results(&rotxn, block_hash)?
             .into_iter()
             .filter_map(|(block_hash, bmm_res)| match bmm_res {
-                BmmResult::Verified => Some(block_hash.get()),
+                BmmResult::Verified => Some(block_hash),
                 BmmResult::Failed => None,
             })
             .collect();
@@ -782,9 +799,9 @@ where
 
     pub async fn request_mainchain_ancestor_infos(
         &self,
-        block_hash: NonZeroBitcoinBlockHash,
+        block_hash: bitcoin::BlockHash,
     ) -> Result<bool, Error> {
-        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(
@@ -807,15 +824,6 @@ where
         body: &Body,
     ) -> Result<bool, Error> {
         let block_hash = header.hash();
-        let Some(main_block_hash) =
-            NonZeroBitcoinBlockHash::new(main_block_hash)
-        else {
-            tracing::error!(
-                %block_hash,
-                "Rejecting block {block_hash} due to all-zero mainchain block hash",
-            );
-            return Ok(false);
-        };
         // Store the header, if ancestors exist
         if let Some(parent) = header.prev_side_hash
             && self.try_get_header(parent)?.is_none()
@@ -826,7 +834,7 @@ where
             return Ok(false);
         }
         // Request mainchain header/infos if they do not exist
-        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(
