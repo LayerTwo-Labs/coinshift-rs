@@ -480,9 +480,13 @@ impl State {
             let utxo = match self.utxos.try_get(rotxn, &key)? {
                 Some(utxo) => utxo,
                 None => {
-                    unconfirmed.get(outpoint).cloned().ok_or(error::NoUtxo {
-                        outpoint: *outpoint,
-                    })?
+                    let utxo = unconfirmed.get(outpoint).cloned().ok_or(
+                        error::NoUtxo {
+                            outpoint: *outpoint,
+                        },
+                    )?;
+                    let () = swap::validate_unconfirmed_spend(outpoint, &utxo)?;
+                    utxo
                 }
             };
             spent_utxos.push(utxo);

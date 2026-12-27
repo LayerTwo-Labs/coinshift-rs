@@ -86,6 +86,8 @@ pub fn prevalidate(
                         .ok_or(error::NoUtxo {
                             outpoint: *outpoint,
                         })?;
+                    let () =
+                        swap::validate_unconfirmed_spend(outpoint, &spent_output)?;
                     spent_utxos.push(spent_output);
                 }
             }
@@ -396,6 +398,8 @@ pub fn validate(
                         .ok_or(error::NoUtxo {
                             outpoint: *outpoint,
                         })?;
+                    let () =
+                        swap::validate_unconfirmed_spend(outpoint, &spent_output)?;
                     spent_utxos.push(spent_output);
                 }
             }

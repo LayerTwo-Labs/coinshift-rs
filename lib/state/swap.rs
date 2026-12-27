@@ -10,7 +10,7 @@ use crate::{
     state::{Error, State, SwapDiagnostic},
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
-        OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
+        Output, OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
         SwapReservation, SwapState, SwapTxId, Transaction, Txid, TxData,
     },
 };
@@ -355,6 +355,21 @@ pub fn validate_swap_claim(
     }
 
     validate_swap_claim_consensus(state, rotxn, transaction)
+}
+
+/// Refuse a spend of a `SwapPending` output that the chain does not carry yet.
+/// The output locks to its swap only when its block connects, so
+/// [`validate_no_locked_outputs`] cannot see it.
+pub fn validate_unconfirmed_spend(
+    outpoint: &OutPoint,
+    output: &Output,
+) -> Result<(), Error> {
+    if output.content.is_swap_pending() {
+        return Err(Error::InvalidTransaction(format!(
+            "Cannot spend unconfirmed swap escrow output {outpoint}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate that non-SwapClaim transactions don't spend locked outputs
@@ -2652,6 +2667,41 @@ mod tests {
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "spending a locked output in a regular tx should be rejected, got {result:?}"
+        );
+    }
+
+    /// An escrow output that a block body or the mempool made is not locked
+    /// yet, so the fill step must refuse a spend of it.
+    #[test]
+    fn fill_rejects_spending_unconfirmed_escrow() {
+        let (_dir, env, state) = test_state();
+        let outpoint = OutPoint::Regular {
+            txid: Txid([9u8; 32]),
+            vout: 0,
+        };
+        let escrow = Output {
+            address: Address([1u8; 20]),
+            content: OutputContent::SwapPending {
+                value: sat(50_000),
+                swap_id: [7u8; 32],
+            },
+        };
+        let tx = Transaction {
+            inputs: vec![(outpoint, [0u8; 32])].into(),
+            proof: Default::default(),
+            outputs: vec![Output {
+                address: Address([2u8; 20]),
+                content: OutputContent::Value(sat(50_000)),
+            }]
+            .into(),
+            data: TxData::Regular,
+        };
+        let rotxn = env.read_txn().unwrap();
+        let unconfirmed = HashMap::from([(outpoint, escrow)]);
+        let result = state.fill_transaction(&rotxn, &unconfirmed, &tx);
+        assert!(
+            matches!(result, Err(Error::InvalidTransaction(_))),
+            "spending an unconfirmed escrow output should be rejected, got {result:?}"
         );
     }
 
