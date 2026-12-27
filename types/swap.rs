@@ -1,7 +1,6 @@
 //! Swap data structures and types
 
 use bitcoin::{self, hashes::Hash as _};
-use blake3;
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
