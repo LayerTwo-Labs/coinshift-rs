@@ -426,7 +426,9 @@ impl NetTask {
             &unconfirmed,
             &mut new_tx.transaction,
         ) {
-            Ok(()) => ctxt.mempool.put(&mut rwtxn, &new_tx).map_err(Error::from),
+            Ok(()) => {
+                ctxt.mempool.put(&mut rwtxn, &new_tx).map_err(Error::from)
+            }
             Err(err) => Err(Error::from(err)),
         };
         match accepted {

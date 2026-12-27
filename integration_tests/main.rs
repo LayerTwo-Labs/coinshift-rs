@@ -102,7 +102,8 @@ const DEFAULT_ENV_FILE: &str = "integrationtests.env";
 /// was asked for explicitly, so it must exist, and its values do override the
 /// environment.
 fn load_env_file() -> anyhow::Result<()> {
-    if let Some(env_filepath) = std::env::var_os("COINSHIFT_INTEGRATION_TEST_ENV")
+    if let Some(env_filepath) =
+        std::env::var_os("COINSHIFT_INTEGRATION_TEST_ENV")
     {
         let env_filepath: &std::path::Path = env_filepath.as_ref();
         tracing::info!("Adding env vars from `{}`", env_filepath.display());

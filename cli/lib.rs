@@ -1,4 +1,6 @@
-use std::{collections::HashMap, marker::PhantomData, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap, marker::PhantomData, path::PathBuf, time::Duration,
+};
 
 use clap::{Parser, Subcommand};
 use http::HeaderMap;

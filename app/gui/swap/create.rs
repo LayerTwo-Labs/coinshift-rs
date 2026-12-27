@@ -218,17 +218,17 @@ impl CreateSwap {
             let l1_amount_val = l1_amount.expect("should not happen");
             let l2_amount_val = l2_amount.expect("should not happen");
 
-            let (spend_height, main_height) =
-                match app.node.get_spend_heights() {
-                    Ok(heights) => heights,
-                    Err(err) => {
-                        let error_msg =
-                            format!("Failed to get spend heights: {err:#}");
-                        tracing::error!("{}", error_msg);
-                        self.error_message = Some(error_msg);
-                        return;
-                    }
-                };
+            let (spend_height, main_height) = match app.node.get_spend_heights()
+            {
+                Ok(heights) => heights,
+                Err(err) => {
+                    let error_msg =
+                        format!("Failed to get spend heights: {err:#}");
+                    tracing::error!("{}", error_msg);
+                    self.error_message = Some(error_msg);
+                    return;
+                }
+            };
 
             let (tx, swap_id) = match app.wallet.create_swap_create_tx(
                 &accumulator,

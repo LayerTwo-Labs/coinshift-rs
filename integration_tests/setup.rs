@@ -10,11 +10,11 @@ use bip300301_enforcer_integration_tests::{
     util::AbortOnDrop,
 };
 use bip300301_enforcer_lib::types::SidechainNumber;
+use coinshift::types::{Network, OutputContent, PointedOutput};
+use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use futures::{TryFutureExt as _, channel::mpsc, future};
 use reserve_port::ReservedPort;
 use thiserror::Error;
-use coinshift::types::{Network, OutputContent, PointedOutput};
-use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 
 use crate::util::CoinshiftApp;
@@ -212,12 +212,17 @@ impl Sidechain for PostSetup {
             rpc_port: reserved_ports.rpc.port(),
         };
         let coinshift_app_task = coinshift_app
-            .spawn_command_with_args::<String, String, _, _, _>([], init.extra_args, {
-                let res_tx = res_tx.clone();
-                move |err| {
-                    let _err: Result<(), _> = res_tx.unbounded_send(Err(err));
-                }
-            });
+            .spawn_command_with_args::<String, String, _, _, _>(
+                [],
+                init.extra_args,
+                {
+                    let res_tx = res_tx.clone();
+                    move |err| {
+                        let _err: Result<(), _> =
+                            res_tx.unbounded_send(Err(err));
+                    }
+                },
+            );
         tracing::debug!("Started coinshift");
         sleep(Duration::from_secs(1)).await;
         let rpc_client = jsonrpsee::http_client::HttpClient::builder()

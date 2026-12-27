@@ -9,11 +9,11 @@ use std::{
 
 use bitcoin::Work;
 use borsh::BorshSerialize;
+use coinshift_types::authorization::BatchVerificationContext;
 use futures::channel::mpsc;
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use coinshift_types::authorization::BatchVerificationContext;
 use tokio::{spawn, task::JoinHandle, time::Duration};
 
 use crate::{

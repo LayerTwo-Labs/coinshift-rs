@@ -11,7 +11,7 @@ use crate::{
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
         Output, OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
-        SwapReservation, SwapState, SwapTxId, Transaction, Txid, TxData,
+        SwapReservation, SwapState, SwapTxId, Transaction, TxData, Txid,
     },
 };
 
@@ -530,7 +530,6 @@ pub fn validate_block_transaction(
         }
     }
 }
-
 
 /// Indices, across the block's spent outputs in body order, of each
 /// `SwapPending` input that a `SwapClaim` spends. The claimer spends these
@@ -1159,7 +1158,9 @@ impl State {
     pub fn connect_swaps(
         &self,
         rwtxn: &mut RwTxn,
-        rpc_config_getter: Option<&dyn Fn(ParentChainType) -> Option<RpcConfig>>,
+        rpc_config_getter: Option<
+            &dyn Fn(ParentChainType) -> Option<RpcConfig>,
+        >,
     ) -> Result<(), Error> {
         let block_height = self.try_get_height(rwtxn)?.ok_or(Error::NoTip)?;
         let block_hash = self.try_get_tip(rwtxn)?.ok_or(Error::NoTip)?;
@@ -2352,7 +2353,6 @@ impl State {
         Ok(())
     }
 
-
     /// Reconstruct all swaps from the blockchain by scanning all blocks
     /// This is useful for:
     /// - Recovering from database corruption
@@ -2441,7 +2441,8 @@ impl State {
                 let txid = transaction.txid();
 
                 // Fill transaction to get spent UTXOs (needed for swap reconstruction)
-                let filled = self.fill_transaction(rwtxn, &HashMap::new(), transaction)?;
+                let filled =
+                    self.fill_transaction(rwtxn, &HashMap::new(), transaction)?;
 
                 match &transaction.data {
                     TxData::SwapCreate {
@@ -2597,7 +2598,6 @@ impl State {
 
         Ok(swap_count)
     }
-
 }
 
 #[cfg(test)]
@@ -2654,7 +2654,8 @@ mod tests {
             outputs: vec![Output {
                 address: Address([2u8; 20]),
                 content: OutputContent::Value(sat(50_000)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::Regular,
         };
         let filled = FilledTransaction {
@@ -2767,7 +2768,8 @@ mod tests {
             outputs: vec![Output {
                 address: Address([4u8; 20]), // attacker, not the recipient
                 content: OutputContent::Value(sat(49_000)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: None,
@@ -2800,7 +2802,8 @@ mod tests {
             outputs: vec![Output {
                 address: recipient,
                 content: OutputContent::Value(sat(50_000)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: None,
@@ -2841,7 +2844,8 @@ mod tests {
                     address: Address([4u8; 20]), // attacker keeps the rest
                     content: OutputContent::Value(sat(49_999)),
                 },
-            ].into(),
+            ]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: None,
@@ -2923,7 +2927,8 @@ mod tests {
             outputs: vec![Output {
                 address: recipient,
                 content: OutputContent::Value(sat(10_000)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: None,
@@ -2956,7 +2961,8 @@ mod tests {
             outputs: vec![Output {
                 address: recipient,
                 content: OutputContent::Value(sat(50_000)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: None,
@@ -3052,7 +3058,8 @@ mod tests {
             outputs: vec![Output {
                 address: paid_to,
                 content: OutputContent::Value(paid),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
                 l2_claimer_address: declared_claimer,
@@ -3076,7 +3083,8 @@ mod tests {
             outputs: vec![Output {
                 address: funding_owner,
                 content: OutputContent::Value(sat(900)),
-            }].into(),
+            }]
+            .into(),
             data: TxData::SwapAccept {
                 swap_id: swap_id.0,
                 l2_claimer_address: claimer,
@@ -3401,7 +3409,8 @@ mod tests {
                     vout: 0,
                 },
                 [0u8; 32],
-            )].into(),
+            )]
+            .into(),
             proof: Default::default(),
             outputs: vec![
                 Output {
@@ -3415,7 +3424,8 @@ mod tests {
                     address: sender,
                     content: OutputContent::Value(sat(change)),
                 },
-            ].into(),
+            ]
+            .into(),
             data: TxData::SwapCreate {
                 swap_id: swap_id.0,
                 parent_chain: ParentChainType::Regtest,

@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use coinshift_types::authorization::BatchVerificationContext;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt, channel::mpsc};
 use heed::types::{SerdeBincode, Unit};
@@ -15,7 +16,6 @@ use sneed::{
     DatabaseUnique, Env, EnvError, RwTxn, RwTxnError, UnitKey,
     db::error::Error as DbError,
 };
-use coinshift_types::authorization::BatchVerificationContext;
 use tokio_stream::StreamNotifyClose;
 use tracing::instrument;
 

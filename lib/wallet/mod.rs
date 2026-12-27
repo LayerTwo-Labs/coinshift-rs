@@ -843,7 +843,8 @@ impl Wallet {
         };
         // An unconfirmed escrow output is not locked yet, and consensus
         // refuses a block that spends the escrow it makes.
-        unconfirmed_utxos.retain(|(_, output)| !output.content.is_swap_pending());
+        unconfirmed_utxos
+            .retain(|(_, output)| !output.content.is_swap_pending());
         unconfirmed_utxos
             .par_sort_unstable_by_key(|(_, output)| output.get_value());
         let confirmed_count = utxos.len();
@@ -1255,7 +1256,6 @@ impl Wallet {
             .map_err(DbError::from)?;
         Ok(addresses)
     }
-
 
     pub fn authorize<R>(
         &self,
@@ -1834,7 +1834,10 @@ mod tests {
             wallet.select_coins(20, 120, sats(3_000), false),
             Err(Error::NotEnoughFunds { .. })
         ));
-        assert_eq!(wallet.select_coins(20, 120, sats(2_000), false)?.total, sats(2_000));
+        assert_eq!(
+            wallet.select_coins(20, 120, sats(2_000), false)?.total,
+            sats(2_000)
+        );
 
         // Deposit mature, coinbase not yet
         let balance = wallet.get_balance(59, 150, false)?;
@@ -1844,7 +1847,10 @@ mod tests {
         let balance = wallet.get_balance(60, 150, false)?;
         assert_eq!(balance.total, sats(16_000));
         assert_eq!(balance.available, sats(8_000));
-        assert_eq!(wallet.select_coins(60, 150, sats(8_000), false)?.total, sats(8_000));
+        assert_eq!(
+            wallet.select_coins(60, 150, sats(8_000), false)?.total,
+            sats(8_000)
+        );
 
         // A coinbase with no recorded height reads as pending, not an error
         let orphan = OutPoint::Coinbase {
@@ -1859,7 +1865,10 @@ mod tests {
         let balance = wallet.get_balance(60, 150, false)?;
         assert_eq!(balance.total, sats(16_500));
         assert_eq!(balance.available, sats(8_000));
-        assert_eq!(wallet.select_coins(60, 150, sats(8_000), false)?.total, sats(8_000));
+        assert_eq!(
+            wallet.select_coins(60, 150, sats(8_000), false)?.total,
+            sats(8_000)
+        );
 
         let _unused = std::fs::remove_dir_all(&test_dir);
         Ok(())
@@ -1898,7 +1907,12 @@ mod tests {
         anyhow::ensure!(wallet.get_utxos()?.len() == 1);
 
         // The chain drops the output, and no block spends it.
-        wallet.sync_confirmed(&HashMap::new(), &HashMap::new(), &HashMap::new(), &[])?;
+        wallet.sync_confirmed(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &[],
+        )?;
         anyhow::ensure!(
             wallet.get_utxos()?.is_empty(),
             "the confirmed row must go when the chain drops the output",
@@ -1941,8 +1955,12 @@ mod tests {
 
         // With the option on the wallet takes it, and marks it unconfirmed so
         // the proof leaves it out.
-        let selected =
-            wallet.select_coins(0, 0, bitcoin::Amount::from_sat(1_000), true)?;
+        let selected = wallet.select_coins(
+            0,
+            0,
+            bitcoin::Amount::from_sat(1_000),
+            true,
+        )?;
         anyhow::ensure!(
             selected.unconfirmed.contains(&outpoint),
             "the wallet takes the coin and marks it unconfirmed",

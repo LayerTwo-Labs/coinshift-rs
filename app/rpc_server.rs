@@ -1,11 +1,6 @@
 use std::{collections::HashSet, net::SocketAddr};
 
 use bitcoin::Amount;
-use jsonrpsee::{
-    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
-    server::Server,
-    types::ErrorObject,
-};
 use coinshift::{
     state,
     types::{
@@ -17,6 +12,11 @@ use coinshift::{
     },
 };
 use coinshift_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
+use jsonrpsee::{
+    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
+    server::Server,
+    types::ErrorObject,
+};
 use tower_http::{
     cors::CorsLayer,
     request_id::{
@@ -190,7 +190,10 @@ impl<const ENABLE_PRIVATE_API: bool>
             authorizations,
         };
         let block_verbose =
-            coinshift_app_rpc_api::node::get_block::BlockVerbose { header, body };
+            coinshift_app_rpc_api::node::get_block::BlockVerbose {
+                header,
+                body,
+            };
         Ok(Some(block_verbose))
     }
 }

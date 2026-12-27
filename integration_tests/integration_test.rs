@@ -7,10 +7,10 @@ use bip300301_enforcer_integration_tests::{
     },
     util::{AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
-use futures::{FutureExt, channel::mpsc::UnboundedSender, future::BoxFuture};
-use jsonrpsee::{core::client::ClientT as _, rpc_params};
 use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift_app_rpc_api::node::RpcClient as _;
+use futures::{FutureExt, channel::mpsc::UnboundedSender, future::BoxFuture};
+use jsonrpsee::{core::client::ClientT as _, rpc_params};
 
 use crate::{
     block_index::block_index_trial,

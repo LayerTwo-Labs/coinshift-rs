@@ -86,8 +86,10 @@ pub fn prevalidate(
                         .ok_or(error::NoUtxo {
                             outpoint: *outpoint,
                         })?;
-                    let () =
-                        swap::validate_unconfirmed_spend(outpoint, &spent_output)?;
+                    let () = swap::validate_unconfirmed_spend(
+                        outpoint,
+                        &spent_output,
+                    )?;
                     spent_utxos.push(spent_output);
                 }
             }
@@ -398,8 +400,10 @@ pub fn validate(
                         .ok_or(error::NoUtxo {
                             outpoint: *outpoint,
                         })?;
-                    let () =
-                        swap::validate_unconfirmed_spend(outpoint, &spent_output)?;
+                    let () = swap::validate_unconfirmed_spend(
+                        outpoint,
+                        &spent_output,
+                    )?;
                     spent_utxos.push(spent_output);
                 }
             }
@@ -1136,10 +1140,22 @@ mod test {
         let (_temp_dir, env, state, header, body, ctxt) =
             chained_block("a_block_carries_a_parent_and_its_child", false)?;
         let rotxn = env.read_txn()?;
-        let (fees, _) = state.validate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)?;
+        let (fees, _) = state.validate_block(
+            &rotxn,
+            &ctxt,
+            &header,
+            CHAINED_MAIN_HEIGHT,
+            &body,
+        )?;
         anyhow::ensure!(fees == bitcoin::Amount::from_sat(2_000));
         let () = state
-            .prevalidate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)
+            .prevalidate_block(
+                &rotxn,
+                &ctxt,
+                &header,
+                CHAINED_MAIN_HEIGHT,
+                &body,
+            )
             .map(|_| ())?;
         Ok(())
     }
@@ -1150,12 +1166,26 @@ mod test {
             chained_block("a_child_before_its_parent_is_rejected", true)?;
         let rotxn = env.read_txn()?;
         anyhow::ensure!(
-            state.validate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body).is_err(),
+            state
+                .validate_block(
+                    &rotxn,
+                    &ctxt,
+                    &header,
+                    CHAINED_MAIN_HEIGHT,
+                    &body
+                )
+                .is_err(),
             "a body that puts a child before its parent must not validate",
         );
         anyhow::ensure!(
             state
-                .prevalidate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)
+                .prevalidate_block(
+                    &rotxn,
+                    &ctxt,
+                    &header,
+                    CHAINED_MAIN_HEIGHT,
+                    &body
+                )
                 .is_err(),
             "prevalidate must reject the same body",
         );

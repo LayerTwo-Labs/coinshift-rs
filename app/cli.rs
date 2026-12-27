@@ -25,7 +25,8 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network: Network,
-    pub network_magic_override: Option<coinshift::net::peer_message::MagicBytes>,
+    pub network_magic_override:
+        Option<coinshift::net::peer_message::MagicBytes>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
