@@ -6,10 +6,6 @@ use std::{
     sync::Arc,
 };
 
-use fallible_iterator::FallibleIterator as _;
-use futures::StreamExt;
-use parking_lot::RwLock;
-use rustreexo::accumulator::proof::Proof;
 use coinshift::{
     miner::{self, Miner},
     node::{self, FatalErrorTx, Node},
@@ -29,6 +25,10 @@ use coinshift::{
     },
     wallet::{self, Wallet},
 };
+use fallible_iterator::FallibleIterator as _;
+use futures::StreamExt;
+use parking_lot::RwLock;
+use rustreexo::accumulator::proof::Proof;
 use tokio::{spawn, sync::RwLock as TokioRwLock, task::JoinHandle};
 use tokio_util::task::LocalPoolHandle;
 use tonic_health::{
@@ -203,7 +203,8 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network: coinshift::types::Network,
-    pub network_magic_override: Option<coinshift::net::peer_message::MagicBytes>,
+    pub network_magic_override:
+        Option<coinshift::net::peer_message::MagicBytes>,
     pub server_names: HashSet<String>,
     pub spend_zero_conf_change: bool,
     pub wallet_dir: PathBuf,
@@ -359,7 +360,9 @@ impl App {
                 )
                 .map_err(node::Error::from)?;
         }
-        rwtxn.commit().map_err(|err| node::Error::DbWrite(err.into()))?;
+        rwtxn
+            .commit()
+            .map_err(|err| node::Error::DbWrite(err.into()))?;
         Ok(())
     }
 
@@ -1077,7 +1080,10 @@ impl App {
                 .submit_block(main_hash, &header, &body)
                 .await
                 .inspect_err(|err| {
-                    tracing::error!("{:#}", coinshift::util::ErrorChain::new(err))
+                    tracing::error!(
+                        "{:#}",
+                        coinshift::util::ErrorChain::new(err)
+                    )
                 })? {
                 true => {
                     tracing::debug!(

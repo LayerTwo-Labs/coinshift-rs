@@ -1,8 +1,8 @@
 use std::task::Poll;
 
+use coinshift::{types::wallet::Balance, util::Watchable, wallet::Wallet};
 use eframe::egui::{self, RichText};
 use strum::{EnumIter, IntoEnumIterator};
-use coinshift::{types::wallet::Balance, util::Watchable, wallet::Wallet};
 use util::{BITCOIN_LOGO_FA, BITCOIN_ORANGE, show_btc_amount};
 
 use crate::{

@@ -402,7 +402,8 @@ impl SwapTxId {
                 s.len()
             ));
         }
-        let bytes = const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
+        let bytes =
+            const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
         if bytes.len() != 32 {
             return Err(format!(
                 "Decoded L1 txid must be 32 bytes, got {}",
@@ -422,7 +423,8 @@ impl SwapTxId {
                 s.len()
             ));
         }
-        let bytes = const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
+        let bytes =
+            const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
         if bytes.len() != 32 {
             return Err(format!(
                 "Decoded L1 txid must be 32 bytes, got {}",

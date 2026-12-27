@@ -1051,7 +1051,7 @@ pub mod mainchain {
         /// as an M3. The bundle only reaches the block producer database, so
         /// this RPC itself needs no mainchain wallet.
         ///
-        /// Thunder as a whole still does. `Miner` holds a `WalletClient`
+        /// Coinshift as a whole still does. `Miner` holds a `WalletClient`
         /// outright, so without `WalletService` there is no miner, no BMM,
         /// and therefore no block to propose a bundle from -- the call site
         /// in `Node::submit_block` is unreachable. Running wallet-free end to

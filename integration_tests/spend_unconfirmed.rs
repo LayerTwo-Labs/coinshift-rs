@@ -18,10 +18,10 @@ use bip300301_enforcer_integration_tests::{
 use std::future::Future;
 
 use bitcoin::Amount;
+use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tracing::Instrument as _;
 
 use crate::{

@@ -24,9 +24,6 @@ pub mod open_api {
 pub mod node {
     use std::collections::HashSet;
 
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use l2l_openapi::open_api;
-    use serde::{Deserialize, Serialize};
     use coinshift_types::{
         Address, Authorization, Authorized, Block, BlockHash, BlockIndex,
         BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body, Header, InPoint,
@@ -36,6 +33,9 @@ pub mod node {
         net::{Peer, PeerAddress, PeerConnectionStatus},
         state::WithdrawalBundleInfo,
     };
+    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+    use l2l_openapi::open_api;
+    use serde::{Deserialize, Serialize};
     use typewit::const_marker::Bool;
     use utoipa::ToSchema;
 
@@ -79,9 +79,9 @@ pub mod node {
     }
 
     pub mod get_block {
+        use coinshift_types::{Authorization, Coinbase, Header};
         use jsonrpsee::{core::RpcResult, proc_macros::rpc};
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
-        use coinshift_types::{Authorization, Coinbase, Header};
         use utoipa::ToSchema;
 
         use crate::node::TransactionVerbose;
@@ -100,8 +100,8 @@ pub mod node {
         }
 
         pub mod verbosity {
-            use serde::{Serialize, de::DeserializeOwned};
             use coinshift_types::Block;
+            use serde::{Serialize, de::DeserializeOwned};
             use typewit::const_marker::Bool;
 
             use crate::node::get_block::BlockVerbose;
@@ -150,17 +150,17 @@ pub mod node {
         }
 
         pub mod untyped {
+            use coinshift_types::{
+                Address, Authorization, Block, BlockHash, Body, Coinbase,
+                CoinbaseTxid, Header, M6id, MerkleRoot, Output, OutputContent,
+                Transaction, Txid, transaction::Outputs,
+            };
             use jsonrpsee::{
                 core::{RpcResult, async_trait},
                 proc_macros::rpc,
             };
             use l2l_openapi::open_api;
             use serde::Serialize;
-            use coinshift_types::{
-                Address, Authorization, Block, BlockHash, Body, Coinbase,
-                CoinbaseTxid, Header, M6id, MerkleRoot, Output, OutputContent,
-                Transaction, Txid, transaction::Outputs,
-            };
             use typewit::const_marker::Bool;
             use utoipa::ToSchema;
 
@@ -331,7 +331,7 @@ pub mod node {
             block_hash: coinshift_types::BlockHash,
         ) -> RpcResult<Vec<bitcoin::BlockHash>>;
 
-        /// Get the best mainchain block hash known by Thunder
+        /// Get the best mainchain block hash known by Coinshift
         #[open_api_method(output_schema(
             PartialSchema = "schema::Optional<schema::BitcoinBlockHash>"
         ))]
@@ -340,7 +340,7 @@ pub mod node {
             &self,
         ) -> RpcResult<Option<bitcoin::BlockHash>>;
 
-        /// Get the best sidechain block hash known by Thunder
+        /// Get the best sidechain block hash known by Coinshift
         #[open_api_method(output_schema(
             PartialSchema = "schema::Optional<coinshift_types::BlockHash>"
         ))]
@@ -422,9 +422,6 @@ pub mod node {
 }
 
 pub mod wallet {
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use l2l_openapi::open_api;
-    use serde::{Deserialize, Serialize};
     use coinshift_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Coinbase,
         CoinbaseTxid, Header, M6id, MerkleRoot, OutPoint, Output,
@@ -432,6 +429,9 @@ pub mod wallet {
         transaction::Outputs,
         wallet::{Balance, TransferDests},
     };
+    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+    use l2l_openapi::open_api;
+    use serde::{Deserialize, Serialize};
     use utoipa::ToSchema;
 
     use crate::{open_api, schema};

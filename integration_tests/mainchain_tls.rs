@@ -13,6 +13,7 @@ use bip300301_enforcer_integration_tests::{
     },
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
+use coinshift_app_rpc_api::node::{PrivateRpcClient as _, RpcClient as _};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
@@ -23,7 +24,6 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use reserve_port::ReservedPort;
-use coinshift_app_rpc_api::node::{PrivateRpcClient as _, RpcClient as _};
 use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::Instrument as _;
@@ -145,13 +145,14 @@ async fn expect_startup_failure(
         rpc_port: rpc.port(),
     };
     let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
-    let _task = coinshift_app.spawn_command_with_args::<String, String, _, _, _>(
-        [],
-        [],
-        move |err| {
-            let _send: Result<(), _> = exit_tx.send(err);
-        },
-    );
+    let _task = coinshift_app
+        .spawn_command_with_args::<String, String, _, _, _>(
+            [],
+            [],
+            move |err| {
+                let _send: Result<(), _> = exit_tx.send(err);
+            },
+        );
     let err = tokio::time::timeout(Duration::from_secs(60), exit_rx)
         .await
         .map_err(|_| {

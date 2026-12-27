@@ -3,8 +3,8 @@
 use std::{collections::HashSet, num::NonZeroUsize};
 
 use borsh::BorshSerialize;
-use serde::{Deserialize, Serialize};
 use coinshift_types::Block;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     net::peer::{PeerState, PeerStateId},

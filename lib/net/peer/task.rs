@@ -7,12 +7,12 @@ use std::{
 };
 
 use bitcoin::hashes::Hash as _;
+use coinshift_types::Block;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt as _, channel::mpsc};
 use hashlink::LinkedHashMap;
 use quinn::SendStream;
 use sneed::{EnvError, RoTxn};
-use coinshift_types::Block;
 
 use crate::{
     archive,

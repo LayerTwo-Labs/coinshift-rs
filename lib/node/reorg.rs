@@ -10,8 +10,8 @@ use sneed::{DbError, EnvError, RoTxn, RwTxn, RwTxnError};
 use crate::{
     archive::Archive,
     mempool::MemPool,
-    parent_chain_rpc::{self, RpcConfig},
     node::error::net_task::Error,
+    parent_chain_rpc::{self, RpcConfig},
     state::{self, State},
     types::{
         BlockHash, Body, Header, MerkleRoot, ParentChainType, Tip,

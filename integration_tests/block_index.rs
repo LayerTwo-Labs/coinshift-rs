@@ -12,14 +12,14 @@ use bip300301_enforcer_integration_tests::{
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use bitcoin::Amount;
-use futures::{
-    FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
-};
 use coinshift::types::{
     BlockIndex, BlockIndexTx, GetValue as _, OutPoint,
     transaction::outpoint::DEPOSIT_MATURITY,
 };
 use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
+use futures::{
+    FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
+};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
