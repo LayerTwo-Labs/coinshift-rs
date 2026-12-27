@@ -66,13 +66,13 @@ BITCOIND_REPLAY_PROTECTION_LOCK_TIME="$(read_env_var "$DEPS_ENV" BITCOIND_REPLAY
 SIGNET_CHAIN_DIR="$(read_env_var "$DEPS_ENV" SIGNET_CHAIN_DIR)"
 
 # --- Binaries under test ---
-# Built from the pinned submodule, so it matches the enforcer library thunder
+# Built from the pinned submodule, so it matches the enforcer library coinshift
 # compiles against.
 echo "Building bip300301_enforcer (from the pinned submodule)..."
 cargo build --manifest-path "$ENFORCER_DIR/Cargo.toml" --bin bip300301_enforcer
 
-echo "Building thunder_app..."
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --bin thunder_app
+echo "Building coinshift_app..."
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --bin coinshift_app
 
 # --- Env file ---
 # Every path is absolute, so the tests do not care what the working directory
@@ -87,7 +87,7 @@ BITCOIND_REPLAY_PROTECTION_LOCK_TIME='$BITCOIND_REPLAY_PROTECTION_LOCK_TIME'
 BITCOIND_UNPATCHED='$BITCOIND_UNPATCHED'
 ELECTRS='$ELECTRS'
 SIGNET_CHAIN_DIR='$SIGNET_CHAIN_DIR'
-THUNDER_APP='$REPO_ROOT/target/debug/thunder_app'
+COINSHIFT_APP='$REPO_ROOT/target/debug/coinshift_app'
 EOF
 
 echo "Wrote $ENV_FILE"

@@ -9,6 +9,8 @@ WORKDIR /workspace
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 
+RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+
 COPY . .
 
 RUN cargo build --locked --release
@@ -16,24 +18,26 @@ RUN cargo build --locked --release
 # Runtime stage
 FROM debian:bookworm-slim
 
+RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+
 # Run as a non-root user so a compromised container cannot write host-mapped
 # paths as root, and so wallet / cookie files created at runtime are not owned
 # by uid 0.
-RUN groupadd --system --gid 1000 thunder \
-    && useradd --system --uid 1000 --gid thunder --home-dir /var/lib/thunder \
-       --shell /usr/sbin/nologin thunder \
-    && mkdir -p /var/lib/thunder \
-    && chown -R thunder:thunder /var/lib/thunder
+RUN groupadd --system --gid 1000 coinshift \
+    && useradd --system --uid 1000 --gid coinshift --home-dir /var/lib/coinshift \
+       --shell /usr/sbin/nologin coinshift \
+    && mkdir -p /var/lib/coinshift \
+    && chown -R coinshift:coinshift /var/lib/coinshift
 
-COPY --from=builder /workspace/target/release/thunder_app /bin/thunder_app
-COPY --from=builder /workspace/target/release/thunder_app_cli /bin/thunder_app_cli
+COPY --from=builder /workspace/target/release/coinshift_app /bin/coinshift_app
+COPY --from=builder /workspace/target/release/coinshift_app_cli /bin/coinshift_app_cli
 
 # Verify we placed the binary in the right place,
 # and that it's executable.
-RUN thunder_app --help
+RUN coinshift_app --help
 
-USER thunder
-WORKDIR /var/lib/thunder
-ENV HOME=/var/lib/thunder
+USER coinshift
+WORKDIR /var/lib/coinshift
+ENV HOME=/var/lib/coinshift
 
-ENTRYPOINT ["thunder_app"]
+ENTRYPOINT ["coinshift_app"]
