@@ -28,8 +28,8 @@ pub mod node {
         Address, Authorization, Authorized, Block, BlockHash, BlockIndex,
         BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body, Header, InPoint,
         M6id, MempoolTx, MerkleRoot, OutPoint, Output, OutputContent,
-        PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
-        WithdrawalBundleStatus,
+        PointedOutput, SpentOutput, Transaction, TxData, Txid,
+        WithdrawalBundle, WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
         state::WithdrawalBundleInfo,
     };
@@ -153,7 +153,7 @@ pub mod node {
             use coinshift_types::{
                 Address, Authorization, Block, BlockHash, Body, Coinbase,
                 CoinbaseTxid, Header, M6id, MerkleRoot, Output, OutputContent,
-                Transaction, Txid, transaction::Outputs,
+                Transaction, TxData, Txid, transaction::Outputs,
             };
             use jsonrpsee::{
                 core::{RpcResult, async_trait},
@@ -196,7 +196,7 @@ pub mod node {
                 Address, Authorization, Block, BlockHash, BlockVerbose, Body,
                 BodyVerbose, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
                 Output, OutputContent, Outputs, Transaction,
-                TransactionVerbose, Txid, schema::BitcoinAddr,
+                TransactionVerbose, TxData, Txid, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
                 schema::UtreexoNodeHash, schema::UtreexoProof,
             ])]
@@ -266,7 +266,7 @@ pub mod node {
             Address, Authorization, BlockHash, BlockIndexOutput,
             BlockIndexSpend, BlockIndexTx, Body, Header, InPoint, M6id,
             MerkleRoot, OutPoint, Output, OutputContent, PeerConnectionStatus,
-            SpentOutput, Transaction, Txid, WithdrawalBundle,
+            SpentOutput, Transaction, TxData, Txid, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
             schema::BitcoinBlockHash, schema::BitcoinOutPoint,
             schema::BitcoinTransaction, schema::SocketAddr,
@@ -425,7 +425,7 @@ pub mod wallet {
     use coinshift_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Coinbase,
         CoinbaseTxid, Header, M6id, MerkleRoot, OutPoint, Output,
-        OutputContent, PointedOutput, Transaction, Txid,
+        OutputContent, PointedOutput, Transaction, TxData, Txid,
         transaction::Outputs,
         wallet::{Balance, TransferDests},
     };
@@ -450,7 +450,7 @@ pub mod wallet {
     #[open_api(ref_schemas[
         Address, Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid,
         Header, M6id, MerkleRoot, OutPoint, Output, OutputContent, Outputs,
-        Transaction, Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
+        Transaction, TxData, Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
         schema::BitcoinOutPoint, schema::UtreexoNodeHash, schema::UtreexoProof,
     ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
@@ -568,9 +568,11 @@ pub mod wallet {
     }
 }
 
+// `create_swap` takes 7 positional params; the RPC macro copies them.
+#[allow(clippy::too_many_arguments)]
 pub mod coinshift {
     use coinshift_types::{
-        Address, MainchainSyncPhase, MainchainSyncProgress, OutPoint,
+        Address, BlockHash, MainchainSyncPhase, MainchainSyncProgress,
         ParentChainType, Swap, SwapDirection, SwapId, SwapState, SwapTxId,
         Txid,
     };
@@ -580,8 +582,8 @@ pub mod coinshift {
     use crate::{open_api, schema};
 
     #[open_api(ref_schemas[
-        Address, MainchainSyncPhase, OutPoint, ParentChainType, Swap,
-        SwapDirection, SwapId, SwapState, SwapTxId, Txid,
+        Address, BlockHash, MainchainSyncPhase, ParentChainType, SwapDirection,
+        SwapId, SwapState, SwapTxId,
     ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
     pub trait Rpc {
