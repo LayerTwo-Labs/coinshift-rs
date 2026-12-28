@@ -1053,28 +1053,21 @@ impl Wallet {
         deposit_main_heights: &HashMap<bitcoin::Txid, u32>,
         utxos: &HashMap<OutPoint, Output>,
     ) -> Result<bool, Error> {
-        let mut rwtxn = rwtxn;
         for (coinbase_txid, height) in coinbase_heights {
-            self.coinbase_height
-                .put(&mut rwtxn, coinbase_txid, height)?;
+            self.coinbase_height.put(rwtxn, coinbase_txid, height)?;
         }
         for (deposit_txid, height) in deposit_main_heights {
-            self.deposit_mainchain_height.put(
-                &mut rwtxn,
-                deposit_txid,
-                height,
-            )?;
+            self.deposit_mainchain_height
+                .put(rwtxn, deposit_txid, height)?;
         }
         let mut last_used_index = 0;
         for (outpoint, output) in utxos {
             let key = OutPointKey::from(outpoint);
-            self.utxos
-                .put(&mut rwtxn, &key, output)
-                .map_err(DbError::from)?;
+            self.utxos.put(rwtxn, &key, output).map_err(DbError::from)?;
             // A new seed between the scan and this write clears the index.
             if let Some(index) = self
                 .address_to_index
-                .try_get(&rwtxn, &output.address)
+                .try_get(rwtxn, &output.address)
                 .map_err(DbError::from)?
             {
                 last_used_index =
@@ -1084,11 +1077,11 @@ impl Wallet {
         let derived_new = if last_used_index
             > self
                 .last_issued_index
-                .get(&rwtxn, &())
+                .get(rwtxn, &())
                 .map_err(DbError::from)?
         {
             self.last_issued_index
-                .put(&mut rwtxn, &(), &last_used_index)
+                .put(rwtxn, &(), &last_used_index)
                 .map_err(DbError::from)?;
             self.derive_lookahead(rwtxn)?
         } else {
