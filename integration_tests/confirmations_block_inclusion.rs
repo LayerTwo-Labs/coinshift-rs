@@ -10,6 +10,7 @@ use bip300301_enforcer_integration_tests::{
     setup::{PostSetup as EnforcerPostSetup, Sidechain as _},
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
+use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift::types::{ParentChainType, SwapState};
 use coinshift_app_rpc_api::{
     coinshift::RpcClient as _, wallet::RpcClient as _,
@@ -67,6 +68,9 @@ async fn confirmations_block_inclusion_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
 
     let l1_recipient = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
 

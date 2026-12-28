@@ -15,6 +15,7 @@ use bip300301_enforcer_integration_tests::{
     },
 };
 use bitcoin::Amount;
+use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
@@ -77,6 +78,9 @@ async fn list_mempool_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to sidechain successfully");
 
     tracing::debug!("Checking that a deposit alone leaves the mempool empty");
