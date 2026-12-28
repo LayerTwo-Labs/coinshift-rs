@@ -51,7 +51,7 @@ pub use transaction::{
 mod util;
 pub mod wallet;
 
-pub const THIS_SIDECHAIN: u8 = 255;
+pub const THIS_SIDECHAIN: u8 = 15;
 
 pub type UtreexoProof = rustreexo::accumulator::proof::Proof<UtreexoNodeHash>;
 

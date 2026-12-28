@@ -48,27 +48,27 @@ Run two or more Coinshift instances on the same machine by giving each its own *
 | What       | Instance 1 (default)    | Instance 2                          |
 |------------|-------------------------|-------------------------------------|
 | Data dir   | default                 | `--datadir <path>`                  |
-| RPC        | `127.0.0.1:6255`        | `--rpc-addr 127.0.0.1:6256`        |
-| P2P        | `0.0.0.0:4255`          | `--net-addr 0.0.0.0:4256`          |
-| CLI target | `http://localhost:6255` | `--rpc-url http://localhost:6256`   |
+| RPC        | `127.0.0.1:6015`        | `--rpc-addr 127.0.0.1:6016`        |
+| P2P        | `0.0.0.0:4015`          | `--net-addr 0.0.0.0:4016`          |
+| CLI target | `http://localhost:6015` | `--rpc-url http://localhost:6016`   |
 
 **Example (second instance):**
 
 ```bash
 cargo run --bin coinshift_app -- --headless \
   --datadir ~/coinshift-instance2 \
-  --rpc-addr 127.0.0.1:6256 \
-  --net-addr 0.0.0.0:4256
+  --rpc-addr 127.0.0.1:6016 \
+  --net-addr 0.0.0.0:4016
 ```
 
 ```bash
 # Talk to the second instance with the CLI
-cargo run --bin coinshift_app_cli -- --rpc-url http://localhost:6256 balance
+cargo run --bin coinshift_app_cli -- --rpc-url http://localhost:6016 balance
 ```
 
 ## CLI commands
 
-The CLI talks to the Coinshift RPC server (default `http://localhost:6255`). Use `--rpc-url` to override. Run `cargo run --bin coinshift_app_cli <command> --help` for per-command help.
+The CLI talks to the Coinshift RPC server (default `http://localhost:6015`). Use `--rpc-url` to override. Run `cargo run --bin coinshift_app_cli <command> --help` for per-command help.
 
 ### Wallet / seed
 

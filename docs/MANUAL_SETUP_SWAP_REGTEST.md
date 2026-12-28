@@ -384,9 +384,9 @@ SWAP_FEE_SATS=1000            # Transaction fee
 REQUIRED_CONFIRMATIONS=1       # For regtest, 1 confirmation is sufficient
 
 # Coinshift app RPC endpoint
-# Default port is 6000 + sidechain_id (typically 6255 for sidechain_id 255)
+# Default port is 6000 + sidechain_id (typically 6015 for sidechain_id 15)
 # Adjust if you started the app with a different --rpc-addr
-COINSHIFT_RPC_URL="http://127.0.0.1:6255"
+COINSHIFT_RPC_URL="http://127.0.0.1:6015"
 ```
 
 Create an open swap (anyone can fill it):
