@@ -82,8 +82,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
@@ -98,20 +97,26 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
+// rustls 0.23.48 deprecates the ring provider for lack of post-quantum key
+// exchange. Thunder peers still use ring, so keep it until thunder moves.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn configure_client() -> Result<ClientConfig, error::ConfigureClient> {
-    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let crypto_provider = Arc::new(ring_provider());
     let crypto = rustls::ClientConfig::builder_with_provider(crypto_provider)
         .with_safe_default_protocol_versions()
         .map_err(error::configure_client::Inner::Rustls)?
