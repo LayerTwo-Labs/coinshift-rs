@@ -31,7 +31,7 @@ use crate::{
 #[derive(Debug)]
 pub enum InternalMessage {
     /// Forward a request
-    ForwardRequest(Request),
+    ForwardRequest(Box<Request>),
     /// Indicates that the requested headers are now available
     Headers(PeerStateId),
     /// Indicates that all requested missing block bodies are now available
@@ -40,7 +40,7 @@ pub enum InternalMessage {
 
 impl From<Request> for InternalMessage {
     fn from(request: Request) -> Self {
-        Self::ForwardRequest(request)
+        Self::ForwardRequest(Box::new(request))
     }
 }
 
