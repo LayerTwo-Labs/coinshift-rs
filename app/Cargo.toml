@@ -46,9 +46,9 @@ url = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
 
-# The coinshift GUI is on eframe 0.31
 [dependencies.eframe]
-version = "0.31.0"
+workspace = true
+features = ["glow", "wayland", "web_screen_reader", "x11"]
 
 [dependencies.tokio]
 workspace = true
