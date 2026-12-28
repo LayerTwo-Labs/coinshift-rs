@@ -23,14 +23,14 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use reserve_port::ReservedPort;
-use thunder_app_rpc_api::node::{PrivateRpcClient as _, RpcClient as _};
+use coinshift_app_rpc_api::node::{PrivateRpcClient as _, RpcClient as _};
 use tokio::time::sleep;
 use tokio_rustls::{TlsAcceptor, rustls};
 use tracing::Instrument as _;
 
 use crate::{
     setup::{Init, MainchainTls, PostSetup},
-    util::{BinPaths, ThunderApp},
+    util::{BinPaths, CoinshiftApp},
 };
 
 /// A fresh CA (returned as PEM), and a TLS acceptor serving a certificate for
@@ -134,18 +134,18 @@ async fn expect_startup_failure(
 ) -> anyhow::Result<()> {
     std::fs::create_dir(data_dir)?;
     let (net, rpc) = (ReservedPort::random()?, ReservedPort::random()?);
-    let thunder_app = ThunderApp {
-        path: bin_paths.thunder()?.clone(),
+    let coinshift_app = CoinshiftApp {
+        path: bin_paths.coinshift()?.clone(),
         data_dir: data_dir.to_owned(),
         log_level: Some(tracing::Level::DEBUG),
         mainchain_grpc_url,
         mainchain_grpc_ca_cert: mainchain_grpc_ca_cert.map(Path::to_owned),
         net_port: net.port(),
-        network: thunder::types::Network::Regtest,
+        network: coinshift::types::Network::Regtest,
         rpc_port: rpc.port(),
     };
     let (exit_tx, exit_rx) = futures::channel::oneshot::channel();
-    let _task = thunder_app.spawn_command_with_args::<String, String, _, _, _>(
+    let _task = coinshift_app.spawn_command_with_args::<String, String, _, _, _>(
         [],
         [],
         move |err| {
@@ -194,7 +194,7 @@ async fn mainchain_tls_task(
     tracing::info!("Checking that certificates are verified");
     let () = expect_startup_failure(
         &bin_paths,
-        &base_dir.join("thunder-untrusting"),
+        &base_dir.join("coinshift-untrusting"),
         url.clone(),
         None,
         "UnknownIssuer",
@@ -203,7 +203,7 @@ async fn mainchain_tls_task(
     // The certificate is for `localhost`
     let () = expect_startup_failure(
         &bin_paths,
-        &base_dir.join("thunder-wrong-name"),
+        &base_dir.join("coinshift-wrong-name"),
         format!("https://127.0.0.1:{proxy_port}{PATH_PREFIX}"),
         Some(&ca_cert),
         "NotValidForName",
@@ -211,7 +211,7 @@ async fn mainchain_tls_task(
     .await?;
     let () = expect_startup_failure(
         &bin_paths,
-        &base_dir.join("thunder-plain"),
+        &base_dir.join("coinshift-plain"),
         format!("http://127.0.0.1:{enforcer_port}"),
         Some(&ca_cert),
         "needs an https",
@@ -221,7 +221,7 @@ async fn mainchain_tls_task(
     // The node must keep the URL's path
     let () = expect_startup_failure(
         &bin_paths,
-        &base_dir.join("thunder-no-path"),
+        &base_dir.join("coinshift-no-path"),
         format!("https://localhost:{proxy_port}"),
         Some(&ca_cert),
         "404",
@@ -232,7 +232,7 @@ async fn mainchain_tls_task(
     let sidechain = PostSetup::setup(
         Init {
             mainchain_tls: Some(MainchainTls { url, ca_cert }),
-            ..Init::new(bin_paths.thunder()?.clone())
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx.clone(),
@@ -254,7 +254,7 @@ async fn mainchain_tls_task(
                 ),
                 ca_cert: base_dir.join("mainchain-ca.pem"),
             }),
-            ..Init::new(bin_paths.thunder()?.clone())
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx,

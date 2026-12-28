@@ -11,7 +11,7 @@ use bip300301_enforcer_integration_tests::{
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use coinshift::types::{ParentChainType, SwapState};
-use coinshift_app_rpc_api::RpcClient as _;
+use coinshift_app_rpc_api::coinshift::RpcClient as _;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };

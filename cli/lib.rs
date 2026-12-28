@@ -1,18 +1,61 @@
-use std::{marker::PhantomData, time::Duration};
+use std::{collections::HashMap, marker::PhantomData, path::PathBuf, time::Duration};
 
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
 
-use thunder_app_rpc_api::{
+use coinshift::parent_chain_rpc::RpcConfig;
+use coinshift_app_rpc_api::{
+    coinshift::RpcClient as _,
     node::{PrivateRpcClient as _, RpcClient as _, get_block::RpcClient as _},
     typewit::const_marker::Bool,
     wallet::RpcClient as _,
 };
-use thunder_types::{
-    Address, M6id, Txid, net::PeerAddress, wallet::TransferDests,
+use coinshift_types::{
+    Address, M6id, ParentChainType, SwapId, Txid, net::PeerAddress,
+    wallet::TransferDests,
 };
 use tracing_subscriber::layer::SubscriberExt as _;
+
+fn l1_config_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("coinshift")
+        .join("l1_rpc_configs.json")
+}
+
+fn read_l1_configs() -> anyhow::Result<HashMap<ParentChainType, RpcConfig>> {
+    let path = l1_config_path();
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let s = std::fs::read_to_string(&path).map_err(|err| {
+        anyhow::anyhow!("read config: {}: {err}", path.display())
+    })?;
+    Ok(serde_json::from_str(&s)?)
+}
+
+fn parse_swap_id(s: &str) -> anyhow::Result<SwapId> {
+    let bytes = const_hex::decode(s)
+        .map_err(|err| anyhow::anyhow!("invalid swap_id hex: {err}"))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        anyhow::anyhow!("swap_id must be 32 bytes (64 hex chars)")
+    })?;
+    Ok(SwapId(arr))
+}
+
+fn parse_parent_chain(s: &str) -> anyhow::Result<ParentChainType> {
+    match s.to_lowercase().as_str() {
+        "btc" => Ok(ParentChainType::BTC),
+        "bch" => Ok(ParentChainType::BCH),
+        "ltc" => Ok(ParentChainType::LTC),
+        "signet" => Ok(ParentChainType::Signet),
+        "regtest" => Ok(ParentChainType::Regtest),
+        _ => Err(anyhow::anyhow!(
+            "unknown parent_chain '{s}', use: btc, bch, ltc, signet, regtest"
+        )),
+    }
+}
 
 struct JsonParser<T>(PhantomData<T>);
 
@@ -89,7 +132,7 @@ pub enum Command {
     GetBestSidechainBlockHash,
     /// Get the block with specified block hash, if it exists
     GetBlock {
-        block_hash: thunder_types::BlockHash,
+        block_hash: coinshift_types::BlockHash,
         verbose: Option<bool>,
     },
     /// Get the current block count
@@ -100,13 +143,13 @@ pub enum Command {
     /// Get the transaction facts of a block in the active chain, with the
     /// outputs that the block created or spent outside its body
     GetBlockIndex {
-        block_hash: thunder_types::BlockHash,
+        block_hash: coinshift_types::BlockHash,
     },
     /// Assemble a block to blind merge mine, without requesting BMM for it
     GetBlockTemplate,
     /// Get mainchain blocks that commit to a specified block hash
     GetBmmInclusions {
-        block_hash: thunder_types::BlockHash,
+        block_hash: coinshift_types::BlockHash,
     },
     /// Get a new address
     GetNewAddress,
@@ -117,10 +160,6 @@ pub enum Command {
     },
     /// Get transaction by txid
     GetTransaction { txid: Txid },
-    /// Get the coin movements that a block applied outside its body
-    GetTwoWayPegEvents {
-        block_hash: thunder_types::BlockHash,
-    },
     /// Get utxos for addresses
     GetUtxos {
         #[arg(required = true)]
@@ -137,12 +176,10 @@ pub enum Command {
     /// Invalidate a block, potentially re-orging to a valid ancestor of the
     /// current tip.
     InvalidateBlock {
-        block_hash: thunder_types::BlockHash,
+        block_hash: coinshift_types::BlockHash,
     },
     /// Get the height of the latest failed withdrawal bundle
     LatestFailedWithdrawalBundleHeight,
-    /// List the transactions the mempool holds
-    ListMempool,
     /// List peers
     ListPeers,
     /// List the transactions that the mempool holds
@@ -167,8 +204,8 @@ pub enum Command {
     SidechainWealth,
     /// Sign a transaction, and optionally broadcast it.
     SignTransaction {
-        #[arg(value_parser = JsonParser::<thunder_types::Transaction>::parse)]
-        transaction: thunder_types::Transaction,
+        #[arg(value_parser = JsonParser::<coinshift_types::Transaction>::parse)]
+        transaction: coinshift_types::Transaction,
         #[arg(default_value_t = false)]
         broadcast: bool,
     },
@@ -176,19 +213,106 @@ pub enum Command {
     SubmitTransaction {
         #[arg(
             value_parser =
-                JsonParser::<thunder_types::AuthorizedTransaction>::parse
+                JsonParser::<coinshift_types::AuthorizedTransaction>::parse
         )]
-        transaction: thunder_types::AuthorizedTransaction,
+        transaction: coinshift_types::AuthorizedTransaction,
     },
     /// Stop the node
     Stop,
+    /// Accept an open swap for your L2 address, on chain.
+    ///
+    /// Do this BEFORE the L1 payment: the reservation gives you the escrow.
+    /// Anyone who watches can front-run a reservation after the payment.
+    AcceptSwap {
+        #[arg(long, value_parser = parse_swap_id)]
+        swap_id: SwapId,
+        /// Defaults to an address of this wallet
+        #[arg(long)]
+        l2_claimer_address: Option<Address>,
+        #[arg(long)]
+        fee_sats: Option<u64>,
+    },
+    /// Cancel a Pending swap, and unlock its outputs
+    CancelSwap {
+        /// Swap ID (64 hex chars)
+        #[arg(value_parser = parse_swap_id)]
+        swap_id: SwapId,
+    },
+    /// Claim a swap after its L1 transaction has the required confirmations.
+    /// Open swaps need l2_claimer_address.
+    ClaimSwap {
+        #[arg(long, value_parser = parse_swap_id)]
+        swap_id: SwapId,
+        #[arg(long)]
+        l2_claimer_address: Option<Address>,
+    },
+    /// Create an L2 to L1 swap. With no l2_recipient, anyone can fill it.
+    CreateSwap {
+        #[arg(long, value_parser = parse_parent_chain)]
+        parent_chain: ParentChainType,
+        #[arg(long)]
+        l1_recipient_address: String,
+        #[arg(long)]
+        l1_amount_sats: u64,
+        #[arg(long)]
+        l2_recipient: Option<Address>,
+        #[arg(long)]
+        l2_amount_sats: u64,
+        #[arg(long)]
+        required_confirmations: Option<u32>,
+        #[arg(long)]
+        fee_sats: u64,
+    },
+    /// Show the L1 RPC config of all chains, or of one chain
+    GetL1Config {
+        #[arg(long, value_parser = parse_parent_chain)]
+        chain: Option<ParentChainType>,
+    },
+    /// Get the status of a swap
+    GetSwapStatus {
+        #[arg(long, value_parser = parse_swap_id)]
+        swap_id: SwapId,
+    },
+    /// List all swaps
+    ListSwaps,
+    /// List swaps for a recipient address
+    ListSwapsByRecipient { recipient: Address },
+    /// Get the progress of the startup sync with the mainchain
+    MainchainSyncProgress,
+    /// Rebuild all swaps from the blockchain
+    ReconstructSwaps,
+    /// Set the wallet seed from a mnemonic, then show addresses and balance
+    RecoverFromMnemonic { mnemonic: String },
+    /// Set the L1 RPC config for a parent chain
+    SetL1Config {
+        #[arg(long, value_parser = parse_parent_chain)]
+        parent_chain: ParentChainType,
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "")]
+        user: String,
+        #[arg(long, default_value = "")]
+        password: String,
+    },
+    /// Set the L1 txid and confirmations of a swap. Open swaps need
+    /// l2_claimer_address.
+    UpdateSwapL1Txid {
+        #[arg(long, value_parser = parse_swap_id)]
+        swap_id: SwapId,
+        #[arg(long)]
+        l1_txid_hex: String,
+        #[arg(long)]
+        confirmations: u32,
+        #[arg(long)]
+        l2_claimer_address: Option<Address>,
+    },
 }
 
 #[derive(Clone, Debug, Parser)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
     /// Base URL used for requests to the RPC server.
-    #[arg(default_value = "http://localhost:6009", long)]
+    #[arg(default_value = "http://localhost:6255", long)]
     pub rpc_url: url::Url,
 
     #[arg(long, help = "Timeout for RPC requests in seconds (default: 60)")]
@@ -331,10 +455,6 @@ where
             let tx_info = rpc_client.get_transaction(txid).await?;
             serde_json::to_string_pretty(&tx_info)?
         }
-        Command::GetTwoWayPegEvents { block_hash } => {
-            let events = rpc_client.get_two_way_peg_events(block_hash).await?;
-            serde_json::to_string_pretty(&events)?
-        }
         Command::GetUtxos { addresses } => {
             let addresses = addresses.into_iter().collect();
             let utxos = rpc_client.get_utxos(addresses).await?;
@@ -366,10 +486,6 @@ where
                 rpc_client.latest_failed_withdrawal_bundle_height().await?;
             serde_json::to_string_pretty(&height)?
         }
-        Command::ListMempool => {
-            let txs = rpc_client.list_mempool().await?;
-            serde_json::to_string_pretty(&txs)?
-        }
         Command::ListPeers => {
             let peers = rpc_client.list_peers().await?;
             serde_json::to_string_pretty(&peers)?
@@ -393,10 +509,11 @@ where
         }
         Command::OpenApiSchema => {
             use utoipa::OpenApi as _;
-            let mut schema = thunder_app_rpc_api::open_api::RpcDoc::openapi();
-            schema.merge(thunder_app_rpc_api::node::PrivateRpcDoc::openapi());
-            schema.merge(thunder_app_rpc_api::node::RpcDoc::openapi());
-            schema.merge(thunder_app_rpc_api::wallet::RpcDoc::openapi());
+            let mut schema = coinshift_app_rpc_api::open_api::RpcDoc::openapi();
+            schema.merge(coinshift_app_rpc_api::node::PrivateRpcDoc::openapi());
+            schema.merge(coinshift_app_rpc_api::node::RpcDoc::openapi());
+            schema.merge(coinshift_app_rpc_api::wallet::RpcDoc::openapi());
+            schema.merge(coinshift_app_rpc_api::coinshift::RpcDoc::openapi());
             schema.to_pretty_json()?
         }
         Command::RemoveFromMempool { txid } => {
@@ -427,6 +544,135 @@ where
         Command::Stop => {
             let () = rpc_client.stop().await?;
             String::default()
+        }
+        Command::AcceptSwap {
+            swap_id,
+            l2_claimer_address,
+            fee_sats,
+        } => {
+            let txid = rpc_client
+                .accept_swap(swap_id, l2_claimer_address, fee_sats)
+                .await?;
+            format!("Swap reserved: txid={txid}")
+        }
+        Command::CancelSwap { swap_id } => {
+            let () = rpc_client.cancel_swap(swap_id).await?;
+            "Swap cancelled".to_owned()
+        }
+        Command::ClaimSwap {
+            swap_id,
+            l2_claimer_address,
+        } => {
+            let txid =
+                rpc_client.claim_swap(swap_id, l2_claimer_address).await?;
+            format!("Swap claimed: txid={txid}")
+        }
+        Command::CreateSwap {
+            parent_chain,
+            l1_recipient_address,
+            l1_amount_sats,
+            l2_recipient,
+            l2_amount_sats,
+            required_confirmations,
+            fee_sats,
+        } => {
+            let (swap_id, txid) = rpc_client
+                .create_swap(
+                    parent_chain,
+                    l1_recipient_address,
+                    l1_amount_sats,
+                    l2_recipient,
+                    l2_amount_sats,
+                    required_confirmations,
+                    fee_sats,
+                )
+                .await?;
+            format!("Swap created: id={swap_id} txid={txid}")
+        }
+        Command::GetL1Config { chain } => {
+            let configs: HashMap<_, _> = read_l1_configs()?
+                .into_iter()
+                .filter(|(parent_chain, _)| {
+                    chain.is_none_or(|chain| chain == *parent_chain)
+                })
+                .collect();
+            serde_json::to_string_pretty(&configs)?
+        }
+        Command::GetSwapStatus { swap_id } => {
+            let status = rpc_client.get_swap_status(swap_id).await?;
+            serde_json::to_string_pretty(&status)?
+        }
+        Command::ListSwaps => {
+            let swaps = rpc_client.list_swaps().await?;
+            serde_json::to_string_pretty(&swaps)?
+        }
+        Command::ListSwapsByRecipient { recipient } => {
+            let swaps = rpc_client.list_swaps_by_recipient(recipient).await?;
+            serde_json::to_string_pretty(&swaps)?
+        }
+        Command::MainchainSyncProgress => {
+            let progress = rpc_client.mainchain_sync_progress().await?;
+            serde_json::to_string_pretty(&progress)?
+        }
+        Command::ReconstructSwaps => {
+            let count = rpc_client.reconstruct_swaps().await?;
+            format!("Reconstructed {count} swaps from blockchain")
+        }
+        Command::RecoverFromMnemonic { mnemonic } => {
+            let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;
+            let addresses = rpc_client.get_wallet_addresses().await?;
+            let balance = rpc_client.balance().await?;
+            format!(
+                "Recovery complete.\nAddresses:\n{}\nBalance: total {} sats, available {} sats",
+                serde_json::to_string_pretty(&addresses)?,
+                balance.total.to_sat(),
+                balance.available.to_sat()
+            )
+        }
+        Command::SetL1Config {
+            parent_chain,
+            url,
+            user,
+            password,
+        } => {
+            let path = l1_config_path();
+            let mut configs = read_l1_configs()?;
+            configs.insert(
+                parent_chain,
+                RpcConfig {
+                    url,
+                    user,
+                    password,
+                },
+            );
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&configs)?)
+                .map_err(|err| {
+                    anyhow::anyhow!("write config: {}: {err}", path.display())
+                })?;
+            format!(
+                "L1 RPC config saved for {} at {}",
+                parent_chain.coin_name(),
+                path.display()
+            )
+        }
+        Command::UpdateSwapL1Txid {
+            swap_id,
+            l1_txid_hex,
+            confirmations,
+            l2_claimer_address,
+        } => {
+            let () = rpc_client
+                .update_swap_l1_txid(
+                    swap_id,
+                    l1_txid_hex,
+                    confirmations,
+                    l2_claimer_address,
+                )
+                .await?;
+            "Swap L1 txid updated".to_owned()
         }
     })
 }
@@ -470,5 +716,44 @@ impl Cli {
         let client = builder.build(self.rpc_url)?;
         let result = handle_command(&client, self.command).await?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn parse_transfer_many() {
+        let address = Address([1u8; 20]);
+        let cli = Cli::parse_from([
+            "coinshift_app_cli",
+            "create-transfer-many",
+            &format!("{{\"{address}\": 1000}}"),
+            "--fee-sats",
+            "500",
+        ]);
+        let Command::CreateTransferMany { dests, fee_sats } = cli.command
+        else {
+            panic!("expected create-transfer-many");
+        };
+        assert_eq!(dests.0, BTreeMap::from([(address, 1000)]));
+        assert_eq!(fee_sats, 500);
+    }
+
+    // A repeated address must not silently drop one of the two payments.
+    #[test]
+    fn refuse_a_repeated_address() {
+        let address = Address([1u8; 20]);
+        let result = Cli::try_parse_from([
+            "coinshift_app_cli",
+            "create-transfer-many",
+            &format!("{{\"{address}\": 1000, \"{address}\": 5000}}"),
+            "--fee-sats",
+            "500",
+        ]);
+        assert!(result.is_err());
     }
 }

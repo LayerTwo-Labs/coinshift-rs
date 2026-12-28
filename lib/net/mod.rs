@@ -15,7 +15,7 @@ use sneed::{
     DatabaseUnique, Env, EnvError, RwTxn, RwTxnError, UnitKey,
     db::error::Error as DbError,
 };
-use thunder_types::authorization::BatchVerificationContext;
+use coinshift_types::authorization::BatchVerificationContext;
 use tokio_stream::StreamNotifyClose;
 use tracing::instrument;
 
@@ -175,26 +175,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub type PeerInfoRx =
     mpsc::UnboundedReceiver<(SocketAddr, Option<PeerConnectionInfo>)>;
 
-mod mainnet_seed_peer_addr {
-    use crate::types::net::{DEFAULT_PORT, PeerAddress};
-
-    pub const DRIVECHA_IN: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.drivecha.in"),
+const BETANET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
+    const ECASH_EU_COM: PeerAddress<&'static str> = PeerAddress {
+        host: url::Host::Domain("seed.beta.ecash.eu.com"),
         port: DEFAULT_PORT,
     };
-    pub const ECASH_EU_COM: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.eu.com"),
-        port: DEFAULT_PORT,
-    };
-    // seed.beta.ecash.ninja
-    pub const ECASH_NINJA: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.ninja"),
-        port: DEFAULT_PORT,
-    };
-}
-const MAINNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
-    use mainnet_seed_peer_addr::{DRIVECHA_IN, ECASH_EU_COM, ECASH_NINJA};
-    &[DRIVECHA_IN, ECASH_EU_COM, ECASH_NINJA]
+    &[ECASH_EU_COM]
 };
 
 const SIGNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
@@ -202,33 +188,19 @@ const SIGNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
         host: url::Host::Ipv4(Ipv4Addr::new(172, 105, 148, 135)),
         port: DEFAULT_PORT,
     };
+    // thunder.bip300.xyz
     const BIP300_XYZ: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("thunder.bip300.xyz"),
+        host: url::Host::Ipv4(Ipv4Addr::new(95, 217, 243, 12)),
         port: DEFAULT_PORT,
     };
     &[SIGNET_MINING_SERVER, BIP300_XYZ]
-};
-
-const FORKNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
-    const BIP300_XYZ: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("explorer.bip300.xyz"),
-        port: DEFAULT_PORT,
-    };
-    &[
-        BIP300_XYZ,
-        PeerAddress {
-            host: url::Host::Ipv4(Ipv4Addr::new(157, 180, 8, 224)),
-            port: DEFAULT_PORT,
-        },
-    ]
 };
 
 const fn seed_peer_addrs(
     network: Network,
 ) -> &'static [PeerAddress<&'static str>] {
     match network {
-        Network::Mainnet => MAINNET_SEED_PEER_ADDRS,
-        Network::Forknet => FORKNET_SEED_PEER_ADDRS,
+        Network::Betanet => BETANET_SEED_PEER_ADDRS,
         Network::Regtest => &[],
         Network::Signet => SIGNET_SEED_PEER_ADDRS,
     }

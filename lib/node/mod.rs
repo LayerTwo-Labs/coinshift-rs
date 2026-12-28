@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
 };
 
 use bitcoin::amount::CheckedSum;
@@ -14,22 +14,23 @@ use tokio::sync::Mutex;
 use tonic::transport::Channel;
 
 use crate::{
-    archive::Archive,
+    archive::{self, Archive},
     mempool::{self, MemPool},
     net::{DialKnownPeersHandle, Net},
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
-        Authorized, AuthorizedTransaction, BlockHash, BmmResult, Body,
-        FilledTransaction, GetValue, Header, M6id, Network, OutPoint,
-        OutPointKey, Output, SpentOutput, Tip, Transaction, Txid,
+        Authorized, AuthorizedTransaction, BlockHash, BlockIndexEvents,
+        BmmResult, Body, FilledTransaction, GetValue, Header, M6id,
+        MainchainSyncProgress, Network, NonZeroBitcoinBlockHash, OutPoint,
+        OutPointKey, Output, SpentOutput, SwapId, Tip, Transaction, Txid,
         WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
-        state::{TwoWayPegEvent, WithdrawalBundleInfo},
+        state::WithdrawalBundleInfo,
     },
-    util::Watchable,
+    util::{ErrorChain, Watchable},
 };
 
 pub(crate) mod error;
@@ -38,6 +39,7 @@ mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
 use net_task::NetTaskHandle;
+mod reorg;
 
 #[derive(Debug)]
 pub struct Config {
@@ -47,6 +49,74 @@ pub struct Config {
     pub network: Network,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
+    /// L1 RPC config JSON (e.g. l1_rpc_configs.json). When set, the node
+    /// checks the L1 transactions of pending swaps.
+    pub l1_rpc_config_path: Option<PathBuf>,
+}
+
+/// A long-running task that stopped with an error
+#[derive(Debug, thiserror::Error)]
+#[error("{task} task error: {err}")]
+pub struct TaskError {
+    pub task: &'static str,
+    /// Rendered error chain
+    pub err: String,
+}
+
+impl TaskError {
+    pub fn new<E>(task: &'static str, err: &E) -> Self
+    where
+        E: std::error::Error,
+    {
+        Self {
+            task,
+            err: format!("{:#}", crate::util::ErrorChain::new(err)),
+        }
+    }
+}
+
+/// Receives the error of any task that stops. The node makes no progress once
+/// its net or mainchain task has ended, while its RPC server keeps answering,
+/// so the owner of the process should exit on the first one.
+pub type FatalErrorTx = futures::channel::mpsc::UnboundedSender<TaskError>;
+
+/// Wrap a task that must run for the life of the node, reporting on
+/// `fatal_error_tx` however it ends: an error, a panic, or returning at all.
+/// A panic unwinds only the task, and a return leaves nothing running in its
+/// place, so both would otherwise leave the node up with a frozen tip.
+/// Aborting the spawned task, as dropping the node does, reports nothing.
+pub fn supervise<Fut, E>(
+    task: &'static str,
+    fut: Fut,
+    fatal_error_tx: FatalErrorTx,
+) -> impl Future<Output = ()> + Send + 'static
+where
+    Fut: Future<Output = Result<(), E>> + Send + 'static,
+    E: std::error::Error,
+{
+    use futures::FutureExt as _;
+    async move {
+        let err = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(Ok(())) => TaskError {
+                task,
+                err: "exited unexpectedly".to_owned(),
+            },
+            Ok(Err(err)) => TaskError::new(task, &err),
+            Err(panic) => {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|msg| (*msg).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string payload".to_owned());
+                TaskError {
+                    task,
+                    err: format!("panicked: {msg}"),
+                }
+            }
+        };
+        tracing::error!("{err}");
+        let _send_err: Result<(), _> = fatal_error_tx.unbounded_send(err);
+    }
 }
 
 /// Handles for spawned tasks / task sets
@@ -64,6 +134,8 @@ pub struct Node<MainchainTransport = Channel> {
     cusf_mainchain: mainchain::ValidatorClient<MainchainTransport>,
     cusf_mainchain_block_producer:
         Option<Arc<Mutex<mainchain::BlockProducerClient<MainchainTransport>>>>,
+    /// Swap IDs we created that are still pending (mempool). Only creator can cancel those.
+    created_pending_swap_ids: Arc<StdMutex<HashSet<SwapId>>>,
     env: sneed::Env<heed::WithoutTls>,
     mempool: MemPool,
     net: Net,
@@ -83,6 +155,7 @@ where
         >,
         rng: &mut R,
         runtime: &tokio::runtime::Runtime,
+        fatal_error_tx: FatalErrorTx,
     ) -> Result<Self, Error>
     where
         mainchain::ValidatorClient<MainchainTransport>: Clone,
@@ -99,6 +172,7 @@ where
             network,
             add_peers,
             server_names,
+            l1_rpc_config_path,
         } = config;
         let env_path = datadir.join("data.mdb");
         // let _ = std::fs::remove_dir_all(&env_path);
@@ -166,12 +240,14 @@ where
             runtime,
             env.clone(),
             archive.clone(),
-            mainchain_task_handle.clone(),
+            l1_rpc_config_path,
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
             peer_info_rx,
+            rng,
             state.clone(),
+            fatal_error_tx,
         );
         let task_handles = TaskHandles {
             _dial_known_peers: Arc::new(dial_known_peers_handle),
@@ -180,11 +256,34 @@ where
         };
         let cusf_mainchain_block_producer = cusf_mainchain_block_producer
             .map(|block_producer| Arc::new(Mutex::new(block_producer)));
+        // Rebuild the swaps from the chain if any swap record is corrupted
+        {
+            let rotxn = env.read_txn().map_err(EnvError::from)?;
+            let corrupted_swaps = state.find_corrupted_swaps(&rotxn)?;
+            drop(rotxn);
+            if !corrupted_swaps.is_empty() {
+                tracing::warn!(
+                    corrupted_count = corrupted_swaps.len(),
+                    "Found corrupted swaps, reconstructing from blockchain"
+                );
+                let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+                let reconstructed_count = state
+                    .reconstruct_swaps_from_blockchain(
+                        &mut rwtxn, &archive, None,
+                    )?;
+                rwtxn.commit().map_err(RwTxnError::from)?;
+                tracing::info!(
+                    reconstructed_swaps = reconstructed_count,
+                    "Reconstructed swaps from blockchain"
+                );
+            }
+        }
         Ok(Self {
             archive,
             batch_verification_ctxt,
             cusf_mainchain,
             cusf_mainchain_block_producer,
+            created_pending_swap_ids: Arc::new(StdMutex::new(HashSet::new())),
             env,
             mempool,
             net,
@@ -193,12 +292,43 @@ where
         })
     }
 
+    /// Record that we created this swap (pending in mempool). Only the creator can cancel it.
+    pub fn add_created_pending_swap(&self, swap_id: SwapId) {
+        if let Ok(mut set) = self.created_pending_swap_ids.lock() {
+            set.insert(swap_id);
+        }
+    }
+
+    /// Returns true if we created this swap and it is still pending (so we may cancel it).
+    pub fn is_created_pending_swap(&self, swap_id: &SwapId) -> bool {
+        self.created_pending_swap_ids
+            .lock()
+            .map(|set| set.contains(swap_id))
+            .unwrap_or(false)
+    }
+
+    /// Remove from created-pending set (e.g. after cancelling or once confirmed).
+    pub fn remove_created_pending_swap(&self, swap_id: &SwapId) {
+        if let Ok(mut set) = self.created_pending_swap_ids.lock() {
+            set.remove(swap_id);
+        }
+    }
+
+    /// Get the progress of the startup sync with the mainchain
+    pub fn mainchain_sync_progress(&self) -> MainchainSyncProgress {
+        self.task_handles.mainchain.sync_progress()
+    }
+
     pub fn env(&self) -> &Env<heed::WithoutTls> {
         &self.env
     }
 
     pub fn archive(&self) -> &Archive {
         &self.archive
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
     }
 
     /// Borrow the CUSF mainchain client
@@ -234,7 +364,7 @@ where
         // re-org if necessary
         if in_active_chain {
             while self.state.try_get_tip(&rwtxn)? != header.prev_side_hash {
-                net_task::disconnect_tip_(
+                reorg::disconnect_tip(
                     &mut rwtxn,
                     &self.archive,
                     &self.mempool,
@@ -277,9 +407,18 @@ where
                 &unconfirmed,
                 &mut transaction.borrow_mut().transaction,
             )?;
+            let main_tip = self
+                .archive
+                .side_tips()
+                .get_mainchain_tip(&rotxn)
+                .map_err(archive::Error::from)?;
+            let main_tip_height = self
+                .archive
+                .get_main_height(&rotxn, main_tip.block_hash())?;
             self.state.validate_transaction(
                 &rotxn,
                 &self.batch_verification_ctxt,
+                main_tip_height,
                 &unconfirmed,
                 transaction.borrow(),
             )?;
@@ -380,6 +519,26 @@ where
         Ok(tip)
     }
 
+    pub fn try_get_mainchain_tip_height(&self) -> Result<Option<u32>, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let mainchain_tip = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rotxn)
+            .map_err(archive::Error::from)?;
+        let height = mainchain_tip.tip_info.map(|info| info.height);
+        Ok(height)
+    }
+
+    /// Next sidechain block height and mainchain tip height, the heights at
+    /// which wallet coins are checked for maturity.
+    pub fn get_spend_heights(&self) -> Result<(u32, u32), Error> {
+        let spend_height =
+            self.try_get_height()?.map_or(0, |height| height + 1);
+        let main_height = self.try_get_mainchain_tip_height()?.unwrap_or(0);
+        Ok((spend_height, main_height))
+    }
+
     pub fn get_tip_accumulator(&self) -> Result<Accumulator, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         Ok(self.state.get_accumulator(&rotxn)?)
@@ -421,7 +580,17 @@ where
         Ok(self.archive.get_header(&txn, block_hash)?)
     }
 
-    fn try_get_block_hash_at(
+    /// Get the block hash at the specified height in the active chain,
+    /// if it exists
+    pub fn try_get_block_hash(
+        &self,
+        height: u32,
+    ) -> Result<Option<BlockHash>, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        self.try_get_block_hash_in(&rotxn, height)
+    }
+
+    fn try_get_block_hash_in(
         &self,
         rotxn: &RoTxn,
         height: u32,
@@ -442,30 +611,22 @@ where
         }
     }
 
-    /// Get the block hash at the specified height in the active chain,
-    /// if it exists
-    pub fn try_get_block_hash(
-        &self,
-        height: u32,
-    ) -> Result<Option<BlockHash>, Error> {
-        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
-        self.try_get_block_hash_at(&rotxn, height)
-    }
-
-    /// Get the coin movements that a block applied outside its body, in the
-    /// order the node applied them
-    pub fn get_two_way_peg_events(
+    /// Get the body of a block in the active chain, with the coin movements
+    /// that the block applied outside its body
+    pub fn get_block_index(
         &self,
         block_hash: BlockHash,
-    ) -> Result<Vec<TwoWayPegEvent>, Error> {
+    ) -> Result<(Body, BlockIndexEvents), Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let height = self.archive.get_height(&rotxn, block_hash)?;
         // The events are keyed by height, so a block off the active chain
-        // would read another block's events.
-        if self.try_get_block_hash_at(&rotxn, height)? != Some(block_hash) {
+        // would read the events of another block.
+        if self.try_get_block_hash_in(&rotxn, height)? != Some(block_hash) {
             return Err(Error::NotInActiveChain { block_hash });
         }
-        Ok(self.state.get_two_way_peg_events(&rotxn, height)?)
+        let body = self.archive.get_body(&rotxn, block_hash)?;
+        let events = self.state.get_block_index_events(&rotxn, height)?;
+        Ok((body, events))
     }
 
     pub fn try_get_body(
@@ -487,7 +648,7 @@ where
     ) -> Result<bitcoin::BlockHash, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let hash = self.archive.get_best_main_verification(&rotxn, hash)?;
-        Ok(hash)
+        Ok(hash.get())
     }
 
     pub fn get_bmm_inclusions(
@@ -500,7 +661,7 @@ where
             .get_bmm_results(&rotxn, block_hash)?
             .into_iter()
             .filter_map(|(block_hash, bmm_res)| match bmm_res {
-                BmmResult::Verified => Some(block_hash),
+                BmmResult::Verified => Some(block_hash.get()),
                 BmmResult::Failed => None,
             })
             .collect();
@@ -534,6 +695,15 @@ where
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
         let mut spent_utxos = HashSet::new();
+        let main_tip_height = {
+            let main_tip = self
+                .archive
+                .side_tips()
+                .get_mainchain_tip(&rwtxn)
+                .map_err(archive::Error::from)?;
+            self.archive
+                .get_main_height(&rwtxn, main_tip.block_hash())?
+        };
         // Outputs the transactions already taken for this block make.
         let mut block_outputs = HashMap::<OutPoint, Output>::new();
         for transaction in transactions {
@@ -550,6 +720,7 @@ where
                 .validate_transaction(
                     &rwtxn,
                     &self.batch_verification_ctxt,
+                    main_tip_height,
                     &block_outputs,
                     &transaction,
                 )
@@ -623,7 +794,7 @@ where
                 .map(Ok)
                 .transpose_into_fallible()
                 .find(|(block_hash, _idx)| {
-                    self.archive.is_descendant(&rotxn, tip, *block_hash)
+                    self.archive.is_descendant(&rotxn, *block_hash, tip)
                 })?
         {
             let body = self.archive.get_body(&rotxn, block_hash)?;
@@ -665,6 +836,46 @@ where
         Ok(bundle)
     }
 
+    /// Compute the 2WPD events that a block with the given
+    /// `prev_main_hash` built on the current tip would connect:
+    /// mainchain events in blocks after the tip's `prev_main_hash`, up
+    /// to and including `prev_main_hash`.
+    pub fn get_pending_two_way_peg_data(
+        &self,
+        prev_main_hash: bitcoin::BlockHash,
+    ) -> Result<mainchain::TwoWayPegData, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let tip_prev_main_hash = self
+            .state
+            .try_get_tip(&rotxn)?
+            .map(|tip| self.archive.get_header(&rotxn, tip))
+            .transpose()?
+            .map(|header| header.prev_main_hash);
+        let block_infos: Vec<_> = self
+            .archive
+            .main_ancestors(&rotxn, prev_main_hash)
+            .take_while(|ancestor| Ok(Some(*ancestor) != tip_prev_main_hash))
+            .filter_map(|ancestor| {
+                let block_info =
+                    self.archive.get_main_block_info(&rotxn, &ancestor)?;
+                if block_info.events.is_empty() {
+                    Ok(None)
+                } else {
+                    let height =
+                        self.archive.get_main_height(&rotxn, ancestor)?;
+                    let block_info = mainchain::two_way_peg_data::BlockInfo {
+                        height,
+                        inner: block_info,
+                    };
+                    Ok(Some((ancestor, block_info)))
+                }
+            })
+            .collect()?;
+        Ok(mainchain::TwoWayPegData {
+            block_info: block_infos.into_iter().rev().collect(),
+        })
+    }
+
     pub fn remove_from_mempool(&self, txid: Txid) -> Result<(), Error> {
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         let () = self.mempool.delete(&mut rwtxn, txid)?;
@@ -697,9 +908,9 @@ where
 
     pub async fn request_mainchain_ancestor_infos(
         &self,
-        block_hash: bitcoin::BlockHash,
+        block_hash: NonZeroBitcoinBlockHash,
     ) -> Result<bool, Error> {
-        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(
@@ -722,6 +933,15 @@ where
         body: &Body,
     ) -> Result<bool, Error> {
         let block_hash = header.hash();
+        let Some(main_block_hash) =
+            NonZeroBitcoinBlockHash::new(main_block_hash)
+        else {
+            tracing::error!(
+                %block_hash,
+                "Rejecting block {block_hash} due to all-zero mainchain block hash",
+            );
+            return Ok(false);
+        };
         // Store the header, if ancestors exist
         if let Some(parent) = header.prev_side_hash
             && self.try_get_header(parent)?.is_none()
@@ -732,7 +952,7 @@ where
             return Ok(false);
         }
         // Request mainchain header/infos if they do not exist
-        let mainchain_task::Response::AncestorInfos(_, res): mainchain_task::Response = self
+        let mainchain_task::Response::AncestorInfos(res): mainchain_task::Response = self
             .task_handles
             .mainchain
             .request_oneshot(mainchain_task::Request::AncestorInfos(
@@ -814,14 +1034,30 @@ where
             if let Some(cusf_mainchain_block_producer) =
                 self.cusf_mainchain_block_producer.as_ref()
             {
-                {
+                let broadcast_res = {
                     let mut cusf_mainchain_block_producer_lock =
                         cusf_mainchain_block_producer.lock().await;
-                    let () = cusf_mainchain_block_producer_lock
+                    cusf_mainchain_block_producer_lock
                         .propose_withdrawal_bundle(bundle.tx())
-                        .await?;
+                        .await
+                };
+                // The new tip is already committed at this point, so a broadcast
+                // failure MUST NOT be reported as a rejected block.
+                // The bundle remains pending until the corresponding mainchain
+                // event is connected, so it is re-broadcast on the next block.
+                match broadcast_res {
+                    Ok(()) => {
+                        tracing::trace!(%m6id, "Proposed withdrawal bundle")
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            %m6id,
+                            "Failed to broadcast withdrawal bundle; \
+                            will retry on next block: {:#}",
+                            ErrorChain::new(&err),
+                        )
+                    }
                 }
-                tracing::trace!(%m6id, "Proposed withdrawal bundle");
             } else {
                 // Without the mainchain's block producer service there is
                 // nowhere to send the bundle, and it stays pending for every

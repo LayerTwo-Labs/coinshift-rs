@@ -12,6 +12,10 @@ enum DefaultRepr {
         main_fee: bitcoin::Amount,
         main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     },
+    SwapPending {
+        value: bitcoin::Amount,
+        swap_id: [u8; 32],
+    },
 }
 
 /// Human-readable representation for Serde
@@ -31,6 +35,15 @@ enum HumanReadableRepr {
         main_fee: bitcoin::Amount,
         #[schema(value_type = schema::BitcoinAddr)]
         main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+    },
+    SwapPending {
+        #[serde(with = "bitcoin::amount::serde::as_sat")]
+        #[serde(rename = "value_sats")]
+        #[schema(value_type = u64)]
+        value: bitcoin::Amount,
+        #[serde(with = "const_hex::serde")]
+        #[schema(value_type = String)]
+        swap_id: [u8; 32],
     },
 }
 
@@ -53,6 +66,11 @@ pub enum Content {
         #[borsh(serialize_with = "util::borsh::serialize::bitcoin_address")]
         main_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
     },
+    SwapPending {
+        #[borsh(serialize_with = "util::borsh::serialize::bitcoin_amount")]
+        value: bitcoin::Amount,
+        swap_id: [u8; 32],
+    },
 }
 
 impl Content {
@@ -61,6 +79,9 @@ impl Content {
     }
     pub fn is_withdrawal(&self) -> bool {
         matches!(self, Self::Withdrawal { .. })
+    }
+    pub fn is_swap_pending(&self) -> bool {
+        matches!(self, Self::SwapPending { .. })
     }
 }
 
@@ -75,6 +96,7 @@ impl GetValue for Content {
             Self::Withdrawal {
                 value, main_fee, ..
             } => value.checked_add(*main_fee).unwrap_or(bitcoin::Amount::MAX),
+            Self::SwapPending { value, .. } => *value,
         }
     }
 }
@@ -92,6 +114,9 @@ impl From<Content> for DefaultRepr {
                 main_fee,
                 main_address,
             },
+            Content::SwapPending { value, swap_id } => {
+                Self::SwapPending { value, swap_id }
+            }
         }
     }
 }
@@ -109,6 +134,9 @@ impl From<Content> for HumanReadableRepr {
                 main_fee,
                 main_address,
             },
+            Content::SwapPending { value, swap_id } => {
+                Self::SwapPending { value, swap_id }
+            }
         }
     }
 }
@@ -126,6 +154,9 @@ impl From<DefaultRepr> for Content {
                 main_fee,
                 main_address,
             },
+            DefaultRepr::SwapPending { value, swap_id } => {
+                Self::SwapPending { value, swap_id }
+            }
         }
     }
 }
@@ -143,6 +174,9 @@ impl From<HumanReadableRepr> for Content {
                 main_fee,
                 main_address,
             },
+            HumanReadableRepr::SwapPending { value, swap_id } => {
+                Self::SwapPending { value, swap_id }
+            }
         }
     }
 }

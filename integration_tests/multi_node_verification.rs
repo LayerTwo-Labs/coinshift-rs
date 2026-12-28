@@ -11,7 +11,11 @@ use bip300301_enforcer_integration_tests::{
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use coinshift::types::ParentChainType;
-use coinshift_app_rpc_api::RpcClient as _;
+use coinshift_app_rpc_api::{
+    coinshift::RpcClient as _,
+    node::{PrivateRpcClient as _, RpcClient as _},
+    wallet::RpcClient as _,
+};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
@@ -59,8 +63,8 @@ async fn setup(
     // Setup Bob's node
     let bob = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
             data_dir_suffix: Some("bob".to_owned()),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx.clone(),
@@ -71,8 +75,8 @@ async fn setup(
     // Setup Alice's node
     let alice = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
             data_dir_suffix: Some("alice".to_owned()),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx.clone(),
@@ -83,8 +87,8 @@ async fn setup(
     // Setup Charles's node (verifier)
     let charles = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
             data_dir_suffix: Some("charles".to_owned()),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx,
@@ -328,7 +332,7 @@ async fn multi_node_verification_task(
     let transfer_txid = nodes
         .bob
         .rpc_client
-        .transfer(alice_receive_address, TRANSFER_AMOUNT, TRANSFER_FEE)
+        .create_transfer(alice_receive_address, TRANSFER_AMOUNT, TRANSFER_FEE)
         .await?;
     tracing::info!(txid = %transfer_txid, "Bob transferred to Alice");
 
@@ -395,7 +399,7 @@ async fn multi_node_verification_task(
     let transfer_txid_alice = nodes
         .alice
         .rpc_client
-        .transfer(bob_receive_address, TRANSFER_AMOUNT / 2, TRANSFER_FEE)
+        .create_transfer(bob_receive_address, TRANSFER_AMOUNT / 2, TRANSFER_FEE)
         .await?;
     tracing::info!(txid = %transfer_txid_alice, "Alice transferred to Bob");
 

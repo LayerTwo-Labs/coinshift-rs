@@ -1,5 +1,7 @@
 //! Connect, disconnect, and reorganize sidechain tips
 
+use std::path::Path;
+
 use error_fatality::Fatality as _;
 use fallible_iterator::FallibleIterator;
 use nonempty::NonEmpty;
@@ -8,10 +10,11 @@ use sneed::{DbError, EnvError, RoTxn, RwTxn, RwTxnError};
 use crate::{
     archive::Archive,
     mempool::MemPool,
+    parent_chain_rpc::{self, RpcConfig},
     node::error::net_task::Error,
     state::{self, State},
     types::{
-        BlockHash, Body, Header, MerkleRoot, Tip,
+        BlockHash, Body, Header, MerkleRoot, ParentChainType, Tip,
         authorization::BatchVerificationContext, proto::mainchain,
     },
 };
@@ -26,6 +29,7 @@ fn connect_tip(
     header: &Header,
     body: &Body,
     two_way_peg_data: &mainchain::TwoWayPegData,
+    l1_rpc_config_path: Option<&Path>,
 ) -> Result<(), Error> {
     let block_hash = header.hash();
     let prev_main_height =
@@ -58,6 +62,19 @@ fn connect_tip(
         )?;
     }
     let () = state.connect_header(rwtxn, header)?;
+    {
+        let rpc_config_getter = l1_rpc_config_path.map(|path| {
+            move |chain: ParentChainType| {
+                parent_chain_rpc::load_rpc_config_from_path(path, chain)
+            }
+        });
+        let () = state.connect_swaps(
+            rwtxn,
+            rpc_config_getter
+                .as_ref()
+                .map(|getter| getter as &dyn Fn(_) -> Option<RpcConfig>),
+        )?;
+    }
     // Withdrawal bundles are constructed AFTER the block's
     // transactions, so that txs in this block can still cancel
     // withdrawal outputs before they are selected.
@@ -69,8 +86,23 @@ fn connect_tip(
         let () = archive.put_body(rwtxn, block_hash, body)?;
     }
     let () = archive.put_accumulator(rwtxn, block_hash, &accumulator)?;
+    // A mempool transaction that spends an input this block spends under
+    // another txid is a double spend, so it goes with its children. The
+    // block's own transactions leave their children behind, because a child of
+    // a confirmed parent spends a confirmed output.
     for transaction in &body.transactions {
-        let () = mempool.delete(rwtxn, transaction.txid())?;
+        let txid = transaction.txid();
+        for (outpoint, _) in &transaction.inputs {
+            match mempool.spender(rwtxn, outpoint)? {
+                Some(spender) if spender != txid => {
+                    let () = mempool.delete(rwtxn, spender)?;
+                }
+                Some(_) | None => (),
+            }
+        }
+    }
+    for transaction in &body.transactions {
+        let () = mempool.delete_confirmed(rwtxn, transaction.txid())?;
     }
     let () = mempool.regenerate_proofs(rwtxn, &accumulator)?;
     Ok(())
@@ -119,6 +151,7 @@ pub(in crate::node) fn disconnect_tip(
         }
     };
     let () = state.disconnect_withdrawal_bundle_creation(rwtxn)?;
+    let () = state.disconnect_swaps(rwtxn)?;
     let () = state.disconnect_tip_body(rwtxn, &tip_header, &tip_body)?;
     let () = state.disconnect_two_way_peg_data(rwtxn, &two_way_peg_data)?;
     let () = state.disconnect_tip_header(rwtxn, &tip_header)?;
@@ -142,7 +175,7 @@ pub(in crate::node) fn disconnect_tip(
         };
     }
     for transaction in tip_body.authorized_transactions().iter().rev() {
-        mempool.put(rwtxn, transaction)?;
+        mempool.put_disconnected(rwtxn, transaction)?;
     }
     let accumulator = state.get_accumulator(rwtxn)?;
     mempool.regenerate_proofs(rwtxn, &accumulator)?;
@@ -308,6 +341,7 @@ pub(in crate::node) fn reorg_to_tip<ThreadLocalStorage>(
     mempool: &MemPool,
     state: &State,
     new_tip: Tip,
+    l1_rpc_config_path: Option<&Path>,
 ) -> Result<bool, Error> {
     let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
     let tip_height = state.try_get_height(&rwtxn)?;
@@ -362,6 +396,7 @@ pub(in crate::node) fn reorg_to_tip<ThreadLocalStorage>(
             &header,
             &body,
             &two_way_peg_data,
+            l1_rpc_config_path,
         ) {
             Ok(()) => (),
             Err(err) => {

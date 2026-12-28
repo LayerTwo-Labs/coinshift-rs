@@ -505,7 +505,9 @@ impl Watchable<()> for MemPool {
 fn parent_txid(outpoint: &OutPoint) -> Option<Txid> {
     match outpoint {
         OutPoint::Regular { txid, .. } => Some(*txid),
-        OutPoint::Coinbase { .. } | OutPoint::Deposit(_) => None,
+        OutPoint::Coinbase { .. }
+        | OutPoint::Deposit(_)
+        | OutPoint::UnsuccessfulWithdrawal { .. } => None,
     }
 }
 
@@ -567,6 +569,7 @@ mod test {
                 inputs: vec![(outpoint, utxo_hash)].into(),
                 proof: Default::default(),
                 outputs: vec![output].into(),
+                data: crate::types::TxData::Regular,
             },
         }
     }

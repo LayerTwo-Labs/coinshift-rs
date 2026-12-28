@@ -21,7 +21,7 @@ use bitcoin::Amount;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
+use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tracing::Instrument as _;
 
 use crate::{
@@ -59,11 +59,7 @@ async fn spend_unconfirmed_task(
     let mut enforcer_post_setup =
         setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain = PostSetup::setup(
-        Init {
-            thunder_app: bin_paths.thunder()?.clone(),
-            data_dir_suffix: None,
-            extra_args: Vec::new(),
-        },
+        Init::new(bin_paths.coinshift()?.clone()),
         &enforcer_post_setup,
         res_tx,
     )
@@ -188,9 +184,8 @@ async fn spend_unconfirmed_off_task(
         setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain = PostSetup::setup(
         Init {
-            thunder_app: bin_paths.thunder()?.clone(),
-            data_dir_suffix: None,
             extra_args: vec!["--spend-zero-conf-change=false".to_owned()],
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx,

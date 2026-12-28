@@ -7,7 +7,7 @@ use utoipa::{
     openapi::{self, RefOr, Schema},
 };
 
-pub use thunder_types::schema::*;
+pub use coinshift_types::schema::*;
 
 pub struct BitcoinTxid;
 

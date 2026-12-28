@@ -37,16 +37,21 @@ pub use hashes::{
 pub mod net;
 pub mod schema;
 pub mod state;
+mod swap;
+pub use swap::{
+    ParentChainType, Swap, SwapDirection, SwapError, SwapId, SwapReservation,
+    SwapState, SwapTxId,
+};
 pub mod transaction;
 pub use transaction::{
     Authorized, AuthorizedTransaction, FilledTransaction, GetAddress, GetValue,
     InPoint, OutPoint, OutPointKey, Output, OutputContent, PointedOutput,
-    PointedOutputRef, SpentOutput, Transaction,
+    PointedOutputRef, SpentOutput, Transaction, TxData,
 };
 mod util;
 pub mod wallet;
 
-pub const THIS_SIDECHAIN: u8 = 9;
+pub const THIS_SIDECHAIN: u8 = 255;
 
 pub type UtreexoProof = rustreexo::accumulator::proof::Proof<UtreexoNodeHash>;
 
@@ -572,11 +577,38 @@ pub struct Tip {
     strum(serialize_all = "lowercase")
 )]
 pub enum Network {
-    Forknet,
     #[default]
-    Mainnet,
+    Betanet,
     Regtest,
     Signet,
+}
+
+/// Step of the startup sync with the mainchain
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MainchainSyncPhase {
+    #[default]
+    Idle,
+    /// Fetch mainchain headers from the enforcer
+    Headers,
+    /// Write the fetched mainchain headers to the archive
+    Writing,
+    /// Connect mainchain blocks to the sidechain state
+    State,
+}
+
+/// Progress of the startup sync with the mainchain
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ToSchema,
+)]
+pub struct MainchainSyncProgress {
+    pub phase: MainchainSyncPhase,
+    pub done: u32,
+    pub total: u32,
+    /// Height of the mainchain tip that the sync moves to
+    pub tip_height: u32,
 }
 
 /// Semver-compatible version
@@ -723,6 +755,7 @@ mod same_block_chain {
             inputs: vec![(deposit_outpoint, hash(&deposit_pointed))].into(),
             proof: Default::default(),
             outputs: vec![parent_output.clone()].into(),
+            data: crate::TxData::Regular,
         };
         let parent_outpoint = OutPoint::Regular {
             txid: parent.txid(),
@@ -737,6 +770,7 @@ mod same_block_chain {
             inputs: vec![(parent_outpoint, hash(&parent_pointed))].into(),
             proof: Default::default(),
             outputs: vec![child_output.clone()].into(),
+            data: crate::TxData::Regular,
         };
         let child_pointed = PointedOutput {
             outpoint: OutPoint::Regular {

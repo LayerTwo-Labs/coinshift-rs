@@ -1,8 +1,8 @@
-//! Mostly a wrapper around thunder_types
+//! Mostly a wrapper around coinshift_types
 
 use std::sync::LazyLock;
 
-pub use thunder_types::*;
+pub use coinshift_types::*;
 
 pub mod proto;
 

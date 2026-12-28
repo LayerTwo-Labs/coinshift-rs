@@ -5,10 +5,11 @@ use error_fatality::Fatality as _;
 
 use crate::{
     archive::side_tips::BmmCommitment,
+    mempool,
     node::{
         Config, Node,
         error::net_task::Error,
-        net_task::{NetTask, NetTaskContext},
+        net_task::{NetTask, NetTaskContext, is_fatal_peer_tx_error},
     },
     state,
     types::{
@@ -38,6 +39,7 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
                 network: Network::Regtest,
                 add_peers: HashSet::new(),
                 server_names: HashSet::new(),
+                l1_rpc_config_path: None,
             },
             ValidatorClient::new(channel),
             None,
@@ -122,6 +124,7 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
             mempool: node.mempool.clone(),
             net: node.net.clone(),
             state: node.state.clone(),
+            l1_rpc_config_path: None,
         };
         for _ in 0..2 {
             NetTask::handle_mainchain_block_event(
@@ -149,4 +152,22 @@ fn invalid_peer_block_is_not_fatal() {
 #[test]
 fn infrastructure_error_is_fatal() {
     assert!(Error::PeerInfoRxClosed.is_fatal());
+}
+
+// a peer that pushes a chain past the ancestor limit, a double spend, or a
+// transaction whose parent just left the mempool, must not stop the net task
+#[test]
+fn a_peer_transaction_this_node_refuses_is_not_fatal() {
+    assert!(!is_fatal_peer_tx_error(&Error::MemPool(
+        mempool::Error::TooManyAncestors {
+            count: mempool::MAX_UNCONFIRMED_ANCESTORS,
+        }
+    )));
+    assert!(!is_fatal_peer_tx_error(&Error::MemPool(
+        mempool::Error::UtxoDoubleSpent
+    )));
+    assert!(!is_fatal_peer_tx_error(&Error::State(
+        state::Error::NotEnoughValueIn
+    )));
+    assert!(is_fatal_peer_tx_error(&Error::PeerInfoRxClosed));
 }

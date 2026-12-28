@@ -27,13 +27,14 @@ pub mod node {
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
-    use thunder_types::{
-        Address, Authorization, Authorized, Block, BlockHash, Body, Header,
-        InPoint, M6id, MerkleRoot, OutPoint, Output, OutputContent,
+    use coinshift_types::{
+        Address, Authorization, Authorized, Block, BlockHash, BlockIndex,
+        BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body, Header, InPoint,
+        M6id, MempoolTx, MerkleRoot, OutPoint, Output, OutputContent,
         PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
         WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
-        state::{TwoWayPegEvent, WithdrawalBundleInfo},
+        state::WithdrawalBundleInfo,
     };
     use typewit::const_marker::Bool;
     use utoipa::ToSchema;
@@ -80,7 +81,7 @@ pub mod node {
     pub mod get_block {
         use jsonrpsee::{core::RpcResult, proc_macros::rpc};
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
-        use thunder_types::{Authorization, Coinbase, Header};
+        use coinshift_types::{Authorization, Coinbase, Header};
         use utoipa::ToSchema;
 
         use crate::node::TransactionVerbose;
@@ -100,7 +101,7 @@ pub mod node {
 
         pub mod verbosity {
             use serde::{Serialize, de::DeserializeOwned};
-            use thunder_types::Block;
+            use coinshift_types::Block;
             use typewit::const_marker::Bool;
 
             use crate::node::get_block::BlockVerbose;
@@ -143,7 +144,7 @@ pub mod node {
             #[method(name = "get_block")]
             async fn get_block(
                 &self,
-                block_hash: thunder_types::BlockHash,
+                block_hash: coinshift_types::BlockHash,
                 verbose: V,
             ) -> RpcResult<Option<V::Response>>;
         }
@@ -155,9 +156,9 @@ pub mod node {
             };
             use l2l_openapi::open_api;
             use serde::Serialize;
-            use thunder_types::{
+            use coinshift_types::{
                 Address, Authorization, Block, BlockHash, Body, Coinbase,
-                CoinbaseTxid, Header, MerkleRoot, Output, OutputContent,
+                CoinbaseTxid, Header, M6id, MerkleRoot, Output, OutputContent,
                 Transaction, Txid, transaction::Outputs,
             };
             use typewit::const_marker::Bool;
@@ -193,7 +194,7 @@ pub mod node {
             /// manually
             #[open_api(ref_schemas[
                 Address, Authorization, Block, BlockHash, BlockVerbose, Body,
-                BodyVerbose, Coinbase, CoinbaseTxid, Header, MerkleRoot,
+                BodyVerbose, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
                 Output, OutputContent, Outputs, Transaction,
                 TransactionVerbose, Txid, schema::BitcoinAddr,
                 schema::BitcoinBlockHash, schema::BitcoinOutPoint,
@@ -205,7 +206,7 @@ pub mod node {
                 #[method(name = "get_block")]
                 async fn get_block(
                     &self,
-                    block_hash: thunder_types::BlockHash,
+                    block_hash: coinshift_types::BlockHash,
                     verbose: Option<bool>,
                 ) -> RpcResult<Option<Response>>;
             }
@@ -217,7 +218,7 @@ pub mod node {
             {
                 async fn get_block(
                     &self,
-                    block_hash: thunder_types::BlockHash,
+                    block_hash: coinshift_types::BlockHash,
                     verbose: Option<bool>,
                 ) -> RpcResult<Option<Response>> {
                     match verbose {
@@ -253,16 +254,6 @@ pub mod node {
         pub block_hash: Option<BlockHash>,
     }
 
-    /// One transaction the mempool holds
-    #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-    pub struct MempoolTx {
-        /// Blake3 over the canonical encoding
-        pub txid: Txid,
-        /// Canonical size in bytes
-        pub size: u64,
-        pub tx: Transaction,
-    }
-
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
     pub struct GetWithdrawalBundleResponse {
         pub info: WithdrawalBundleInfo,
@@ -272,9 +263,10 @@ pub mod node {
     #[open_api(
         merge_apis[get_block::RpcDoc],
         ref_schemas[
-            Address, Authorization, BlockHash, Body, Header, InPoint, M6id,
+            Address, Authorization, BlockHash, BlockIndexOutput,
+            BlockIndexSpend, BlockIndexTx, Body, Header, InPoint, M6id,
             MerkleRoot, OutPoint, Output, OutputContent, PeerConnectionStatus,
-            SpentOutput, Transaction, TwoWayPegEvent, Txid, WithdrawalBundle,
+            SpentOutput, Transaction, Txid, WithdrawalBundle,
             WithdrawalBundleInfo, WithdrawalBundleStatus, schema::BitcoinAddr,
             schema::BitcoinBlockHash, schema::BitcoinOutPoint,
             schema::BitcoinTransaction, schema::SocketAddr,
@@ -311,13 +303,23 @@ pub mod node {
         /// Get the block hash at the specified height in the active chain,
         /// if it exists
         #[open_api_method(output_schema(
-            PartialSchema = "schema::Optional<thunder_types::BlockHash>"
+            PartialSchema = "schema::Optional<coinshift_types::BlockHash>"
         ))]
         #[method(name = "get_block_hash")]
         async fn get_block_hash(
             &self,
             height: u32,
-        ) -> RpcResult<Option<thunder_types::BlockHash>>;
+        ) -> RpcResult<Option<coinshift_types::BlockHash>>;
+
+        /// Get the txids, sizes and encodings of the transactions of a block
+        /// in the active chain, with the outputs that the block created or
+        /// spent outside its body
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "get_block_index")]
+        async fn get_block_index(
+            &self,
+            block_hash: coinshift_types::BlockHash,
+        ) -> RpcResult<BlockIndex>;
 
         /// Get mainchain blocks that commit to a specified block hash
         #[open_api_method(output_schema(
@@ -326,7 +328,7 @@ pub mod node {
         #[method(name = "get_bmm_inclusions")]
         async fn get_bmm_inclusions(
             &self,
-            block_hash: thunder_types::BlockHash,
+            block_hash: coinshift_types::BlockHash,
         ) -> RpcResult<Vec<bitcoin::BlockHash>>;
 
         /// Get the best mainchain block hash known by Thunder
@@ -340,12 +342,12 @@ pub mod node {
 
         /// Get the best sidechain block hash known by Thunder
         #[open_api_method(output_schema(
-            PartialSchema = "schema::Optional<thunder_types::BlockHash>"
+            PartialSchema = "schema::Optional<coinshift_types::BlockHash>"
         ))]
         #[method(name = "get_best_sidechain_block_hash")]
         async fn get_best_sidechain_block_hash(
             &self,
-        ) -> RpcResult<Option<thunder_types::BlockHash>>;
+        ) -> RpcResult<Option<coinshift_types::BlockHash>>;
 
         /// Get stxos for addresses
         #[method(name = "get_stxos")]
@@ -360,16 +362,6 @@ pub mod node {
             &self,
             txid: Txid,
         ) -> RpcResult<Option<GetTransactionResponse>>;
-
-        /// Get the coin movements that a block applied outside its body: a
-        /// mainchain deposit, a withdrawal bundle spend, and the outputs a
-        /// failed bundle returned. The list keeps the order the node applied.
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "get_two_way_peg_events")]
-        async fn get_two_way_peg_events(
-            &self,
-            block_hash: thunder_types::BlockHash,
-        ) -> RpcResult<Vec<TwoWayPegEvent>>;
 
         /// Get utxos for addresses
         #[method(name = "get_utxos")]
@@ -395,7 +387,9 @@ pub mod node {
             &self,
         ) -> RpcResult<Option<u32>>;
 
-        /// List the transactions the mempool holds, in no particular order.
+        /// List the transactions that the mempool holds, in no particular
+        /// order
+        #[open_api_method(output_schema(ToSchema))]
         #[method(name = "list_mempool")]
         async fn list_mempool(&self) -> RpcResult<Vec<MempoolTx>>;
 
@@ -431,10 +425,12 @@ pub mod wallet {
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
-    use thunder_types::{
+    use coinshift_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Coinbase,
-        Header, MerkleRoot, OutPoint, Output, OutputContent, PointedOutput,
-        Transaction, Txid, transaction::Outputs, wallet::Balance,
+        CoinbaseTxid, Header, M6id, MerkleRoot, OutPoint, Output,
+        OutputContent, PointedOutput, Transaction, Txid,
+        transaction::Outputs,
+        wallet::{Balance, TransferDests},
     };
     use utoipa::ToSchema;
 
@@ -452,9 +448,9 @@ pub mod wallet {
     }
 
     #[open_api(ref_schemas[
-        Address, Authorization, Block, BlockHash, Body, Coinbase, Header,
-        MerkleRoot, OutPoint, Output, OutputContent, Outputs, Transaction,
-        Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
+        Address, Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid,
+        Header, M6id, MerkleRoot, OutPoint, Output, OutputContent, Outputs,
+        Transaction, Txid, schema::BitcoinAddr, schema::BitcoinBlockHash,
         schema::BitcoinOutPoint, schema::UtreexoNodeHash, schema::UtreexoProof,
     ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
@@ -482,6 +478,15 @@ pub mod wallet {
             &self,
             dest: Address,
             value_sats: u64,
+            fee_sats: u64,
+        ) -> RpcResult<Txid>;
+
+        /// Create a tx that transfers funds to each address in `dests`,
+        /// which maps an address to a value in sats.
+        #[method(name = "create_transfer_many")]
+        async fn create_transfer_many(
+            &self,
+            dests: TransferDests,
             fee_sats: u64,
         ) -> RpcResult<Txid>;
 
@@ -525,7 +530,7 @@ pub mod wallet {
         #[method(name = "get_new_address")]
         async fn get_new_address(&self) -> RpcResult<Address>;
 
-        /// Get wallet addresses, sorted by base58 encoding
+        /// Get the issued wallet addresses, sorted by base58 encoding
         #[method(name = "get_wallet_addresses")]
         async fn get_wallet_addresses(&self) -> RpcResult<Vec<Address>>;
 
@@ -560,6 +565,110 @@ pub mod wallet {
             transaction: Transaction,
             broadcast: Option<bool>,
         ) -> RpcResult<Authorized<Transaction>>;
+    }
+}
+
+pub mod coinshift {
+    use coinshift_types::{
+        Address, MainchainSyncPhase, MainchainSyncProgress, OutPoint,
+        ParentChainType, Swap, SwapDirection, SwapId, SwapState, SwapTxId,
+        Txid,
+    };
+    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+    use l2l_openapi::open_api;
+
+    use crate::{open_api, schema};
+
+    #[open_api(ref_schemas[
+        Address, MainchainSyncPhase, OutPoint, ParentChainType, Swap,
+        SwapDirection, SwapId, SwapState, SwapTxId, Txid,
+    ])]
+    #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
+    pub trait Rpc {
+        /// Accept an open swap for a claimer, before the L1 payment.
+        /// The reservation is on chain, so every node agrees who can claim.
+        /// `l2_claimer_address` defaults to an address of this wallet.
+        #[method(name = "accept_swap")]
+        async fn accept_swap(
+            &self,
+            swap_id: SwapId,
+            l2_claimer_address: Option<Address>,
+            fee_sats: Option<u64>,
+        ) -> RpcResult<Txid>;
+
+        /// Cancel a Pending swap, and unlock its outputs
+        #[method(name = "cancel_swap")]
+        async fn cancel_swap(&self, swap_id: SwapId) -> RpcResult<()>;
+
+        /// Claim a swap after its L1 transaction has the required
+        /// confirmations. Open swaps need `l2_claimer_address`.
+        #[method(name = "claim_swap")]
+        async fn claim_swap(
+            &self,
+            swap_id: SwapId,
+            l2_claimer_address: Option<Address>,
+        ) -> RpcResult<Txid>;
+
+        /// Create an L2 to L1 swap. With no `l2_recipient`, anyone can fill
+        /// the swap.
+        #[open_api_method(output_schema(
+            PartialSchema = "schema::Tuple<SwapId, Txid>"
+        ))]
+        #[method(name = "create_swap")]
+        async fn create_swap(
+            &self,
+            parent_chain: ParentChainType,
+            l1_recipient_address: String,
+            l1_amount_sats: u64,
+            l2_recipient: Option<Address>,
+            l2_amount_sats: u64,
+            required_confirmations: Option<u32>,
+            fee_sats: u64,
+        ) -> RpcResult<(SwapId, Txid)>;
+
+        /// Get swap status
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "get_swap_status")]
+        async fn get_swap_status(
+            &self,
+            swap_id: SwapId,
+        ) -> RpcResult<Option<Swap>>;
+
+        /// List all swaps
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "list_swaps")]
+        async fn list_swaps(&self) -> RpcResult<Vec<Swap>>;
+
+        /// List swaps for a recipient
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "list_swaps_by_recipient")]
+        async fn list_swaps_by_recipient(
+            &self,
+            recipient: Address,
+        ) -> RpcResult<Vec<Swap>>;
+
+        /// Get the progress of the startup sync with the mainchain
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "mainchain_sync_progress")]
+        async fn mainchain_sync_progress(
+            &self,
+        ) -> RpcResult<MainchainSyncProgress>;
+
+        /// Rebuild all swaps from the blockchain, and return the number of
+        /// swaps
+        #[method(name = "reconstruct_swaps")]
+        async fn reconstruct_swaps(&self) -> RpcResult<u32>;
+
+        /// Set the L1 txid of a swap. For open swaps, the claim is only valid
+        /// for `l2_claimer_address`.
+        #[method(name = "update_swap_l1_txid")]
+        async fn update_swap_l1_txid(
+            &self,
+            swap_id: SwapId,
+            l1_txid_hex: String,
+            confirmations: u32,
+            l2_claimer_address: Option<Address>,
+        ) -> RpcResult<()>;
     }
 }
 

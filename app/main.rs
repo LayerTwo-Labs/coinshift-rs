@@ -1,6 +1,11 @@
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use clap::Parser as _;
+use coinshift::{parent_chain_rpc, types::ParentChainType};
 use futures::StreamExt as _;
 use mimalloc::MiMalloc;
 use tokio::signal::ctrl_c;
@@ -124,8 +129,8 @@ fn set_tracing_subscriber(
                 "h2::codec::framed_write",
                 saturating_pred_level(saturating_pred_level(log_level)),
             ),
-            ("thunder", log_level),
-            ("thunder_app", log_level),
+            ("coinshift", log_level),
+            ("coinshift_app", log_level),
             (
                 "tower::buffer::worker",
                 saturating_pred_level(saturating_pred_level(log_level)),
@@ -176,15 +181,18 @@ fn set_tracing_subscriber(
     Ok((line_buffer, rolling_log_guard))
 }
 
-#[derive(Debug)]
-struct EguiAppConfig {
-    rpc_addr: SocketAddr,
+/// Lets the GUI retry startup after the L1 config changes
+pub(crate) struct EguiAppConfig {
+    pub app_config: app::Config,
+    pub fatal_error_tx: coinshift::node::FatalErrorTx,
+    pub private_rpc_addr: SocketAddr,
+    pub rpc_addr: SocketAddr,
 }
 
 fn run_egui_app(
     config: EguiAppConfig,
     line_buffer: LineBuffer,
-    app: Result<crate::app::App, crate::app::Error>,
+    app_result: Result<crate::app::App, crate::app::Error>,
 ) -> Result<(), eframe::Error> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -194,11 +202,12 @@ fn run_egui_app(
     let rpc_addr = url::Url::parse(&format!("http://{}", config.rpc_addr))
         .expect("failed to parse rpc addr");
     eframe::run_native(
-        "Thunder",
+        "Coinshift",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(gui::EguiApp::new(
-                app.ok(),
+                app_result,
+                config,
                 cc,
                 line_buffer,
                 rpc_addr,
@@ -207,11 +216,67 @@ fn run_egui_app(
     )
 }
 
+fn l1_config_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("coinshift")
+        .join("l1_rpc_configs.json")
+}
+
+fn write_l1_config_from_flags(
+    l1_signet: bool,
+    l1_bch_testnet4: bool,
+) -> anyhow::Result<()> {
+    let path = l1_config_path();
+    let mut chains = Vec::new();
+    if l1_signet {
+        chains.push(ParentChainType::Signet);
+    }
+    if l1_bch_testnet4 {
+        chains.push(ParentChainType::BCH);
+    }
+    parent_chain_rpc::write_l1_config_file(&path, &chains)?;
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // Configure the allocator before Tokio spins up worker threads.
     configure_mimalloc();
     let cli = cli::Cli::parse();
-    let config = cli.get_config()?;
+
+    // Handle init subcommand: write L1 config and exit
+    if let Some(cli::AppSubcommand::Init {
+        l1_signet,
+        l1_bch_testnet4,
+    }) = &cli.command
+    {
+        let path = l1_config_path();
+        let mut chains = Vec::new();
+        if *l1_signet {
+            chains.push(ParentChainType::Signet);
+        }
+        if *l1_bch_testnet4 {
+            chains.push(ParentChainType::BCH);
+        }
+        parent_chain_rpc::write_l1_config_file(&path, &chains)?;
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stdout)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .with_target(false)
+            .init();
+        tracing::info!(
+            "L1 config written to {} (Signet: {}, BCH Testnet4: {})",
+            path.display(),
+            l1_signet,
+            l1_bch_testnet4
+        );
+        return Ok(());
+    }
+
+    if cli.run.l1_signet || cli.run.l1_bch_testnet4 {
+        write_l1_config_from_flags(cli.run.l1_signet, cli.run.l1_bch_testnet4)?;
+    }
+    let config = cli.run.get_config()?;
     let (line_buffer, _rolling_log_guard) = set_tracing_subscriber(
         config.log_dir.as_deref(),
         config.log_level,
@@ -237,6 +302,12 @@ fn main() -> anyhow::Result<()> {
         spend_zero_conf_change: config.spend_zero_conf_change,
         wallet_dir: config.wallet_dir,
     };
+    let egui_app_config = EguiAppConfig {
+        app_config: app_config.clone(),
+        fatal_error_tx: fatal_error_tx.clone(),
+        private_rpc_addr: config.private_rpc_addr,
+        rpc_addr: config.rpc_addr,
+    };
     let app =
         app::App::new(app_config, fatal_error_tx.clone()).inspect(|app| {
             // spawn rpc server
@@ -254,7 +325,7 @@ fn main() -> anyhow::Result<()> {
                     )
                     .await
                     {
-                        let err = thunder::node::TaskError {
+                        let err = coinshift::node::TaskError {
                             task: "RPC server",
                             err: format!("{err:#}"),
                         };
@@ -275,11 +346,9 @@ fn main() -> anyhow::Result<()> {
                 Arc::new(rt)
             }
         };
-        let egui_app_config = EguiAppConfig {
-            rpc_addr: config.rpc_addr,
-        };
         let _rt_guard = rt.enter();
         // For GUI mode we want the GUI to start, even if the app fails to start.
+        // User can update L1 config in the L1 Config pane and retry startup.
         return run_egui_app(egui_app_config, line_buffer, app)
             .map_err(|e| anyhow::anyhow!("failed to run egui app: {e:#}"));
     }

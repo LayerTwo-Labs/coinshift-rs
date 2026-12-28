@@ -18,8 +18,8 @@ use bip300301_enforcer_integration_tests::{
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use thunder::types::OutPoint;
-use thunder_app_rpc_api::node::RpcClient as _;
+use coinshift::types::transaction::outpoint::{DEPOSIT_MATURITY, OutPoint};
+use coinshift_app_rpc_api::node::RpcClient as _;
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -62,15 +62,14 @@ async fn unknown_withdrawal_task(
         setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain_withdrawer = PostSetup::setup(
         Init {
-            thunder_app: bin_paths.thunder()?.clone(),
             data_dir_suffix: Some("withdrawer".to_owned()),
-            extra_args: Vec::new(),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx.clone(),
     )
     .await?;
-    tracing::info!("Setup thunder withdrawer node successfully");
+    tracing::info!("Setup coinshift withdrawer node successfully");
     let withdrawer_deposit_address =
         sidechain_withdrawer.get_deposit_address().await?;
     let () = deposit(
@@ -82,6 +81,9 @@ async fn unknown_withdrawal_task(
     )
     .await?;
     tracing::info!("Deposited to sidechain successfully");
+    let () = sidechain_withdrawer
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     let () = withdraw_succeed(
         &mut enforcer_post_setup,
         &mut sidechain_withdrawer,
@@ -94,15 +96,14 @@ async fn unknown_withdrawal_task(
     // New sidechain node, starting from scratch
     let mut sidechain_successor = PostSetup::setup(
         Init {
-            thunder_app: bin_paths.thunder()?.clone(),
             data_dir_suffix: Some("successor".to_owned()),
-            extra_args: Vec::new(),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup thunder successor node successfully");
+    tracing::info!("Setup coinshift successor node successfully");
     tracing::debug!("BMM 1 block");
     sidechain_successor
         .bmm_single(&mut enforcer_post_setup)

@@ -1662,19 +1662,22 @@ pub(crate) mod test {
     use bitcoin::hashes::Hash as _;
     use fallible_iterator::FallibleIterator as _;
 
-    use crate::{archive::Archive, types::proto::mainchain::BlockHeaderInfo};
+    use crate::{
+        archive::Archive,
+        types::{NonZeroBitcoinBlockHash, proto::mainchain::BlockHeaderInfo},
+    };
 
     pub(crate) fn temp_env(
         test_name: &str,
-    ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env)> {
+    ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env<heed::WithoutTls>)> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let temp_dir = temp_dir::TempDir::with_prefix(format!(
-            "thunder-{test_name}-{}-{nanos}",
+            "coinshift-{test_name}-{}-{nanos}",
             std::process::id()
         ))?;
-        let mut opts = heed::EnvOpenOptions::new();
+        let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
         opts.map_size(64 * 1024 * 1024).max_dbs(Archive::NUM_DBS);
         let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
         Ok((temp_dir, env))
@@ -1685,12 +1688,15 @@ pub(crate) mod test {
             let mut bytes = [0u8; 32];
             bytes[0] = 0xff;
             bytes[1..5].copy_from_slice(&height.to_le_bytes());
-            bitcoin::BlockHash::from_byte_array(bytes)
+            NonZeroBitcoinBlockHash::new(bitcoin::BlockHash::from_byte_array(
+                bytes,
+            ))
+            .expect("the first byte is not zero")
         };
         let prev_block_hash = if height == 0 {
             bitcoin::BlockHash::all_zeros()
         } else {
-            main_header_info(height - 1).block_hash
+            main_header_info(height - 1).block_hash.get()
         };
         BlockHeaderInfo {
             block_hash,
@@ -1719,10 +1725,10 @@ pub(crate) mod test {
             archive
                 .side_tips()
                 .get_mainchain_tip(&rwtxn)?
-                .tip_info
+                .try_block_hash()
                 .is_none()
         );
-        let chain_tip = main_header_info(CHAIN_LEN - 1).block_hash;
+        let chain_tip = main_header_info(CHAIN_LEN - 1).block_hash.get();
         let walk =
             |rwtxn: &sneed::RwTxn| -> Result<Vec<u32>, crate::archive::Error> {
                 let mut connected: Vec<u32> = Vec::new();
@@ -1748,7 +1754,7 @@ pub(crate) mod test {
         let heights = (0..CHAIN_LEN).collect::<Vec<_>>();
         assert_eq!(walk(&rwtxn)?, heights);
         for height in 0..CHAIN_LEN {
-            let block_hash = main_header_info(height).block_hash;
+            let block_hash = main_header_info(height).block_hash.get();
             archive.main_block_hash_to_height.put(
                 &mut rwtxn,
                 &block_hash,

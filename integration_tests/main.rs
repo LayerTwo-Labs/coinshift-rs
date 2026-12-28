@@ -6,12 +6,18 @@ use tracing_subscriber::{filter as tracing_filter, layer::SubscriberExt};
 
 mod block_index;
 mod block_template;
+mod confirmations_block_inclusion;
 mod ibd;
 mod integration_test;
+mod l1_rpc_dependency;
+mod l1_txid_uniqueness;
+mod l1_verification_rpc_only;
 mod list_mempool;
 mod mainchain_tls;
+mod multi_node_verification;
 mod setup;
 mod spend_unconfirmed;
+mod swap_creation;
 mod unknown_withdrawal;
 mod util;
 
@@ -92,11 +98,11 @@ const DEFAULT_ENV_FILE: &str = "integrationtests.env";
 /// Env files are a convenience only: setting the variables in the environment
 /// works just as well, and takes precedence over [`DEFAULT_ENV_FILE`].
 ///
-/// `THUNDER_INTEGRATION_TEST_ENV` names an env file to load instead. That one
+/// `COINSHIFT_INTEGRATION_TEST_ENV` names an env file to load instead. That one
 /// was asked for explicitly, so it must exist, and its values do override the
 /// environment.
 fn load_env_file() -> anyhow::Result<()> {
-    if let Some(env_filepath) = std::env::var_os("THUNDER_INTEGRATION_TEST_ENV")
+    if let Some(env_filepath) = std::env::var_os("COINSHIFT_INTEGRATION_TEST_ENV")
     {
         let env_filepath: &std::path::Path = env_filepath.as_ref();
         tracing::info!("Adding env vars from `{}`", env_filepath.display());

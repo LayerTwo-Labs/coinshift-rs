@@ -586,7 +586,11 @@ impl SwapDetail {
 
         let locked_utxos: HashMap<_, _> =
             locked_outputs.iter().cloned().collect();
-        if let Err(err) = app.wallet.put_utxos(&locked_utxos) {
+        if let Err(err) = app.wallet.put_utxos(
+            &HashMap::new(),
+            &HashMap::new(),
+            &locked_utxos,
+        ) {
             self.claim_error = Some(format!(
                 "Failed to add locked outputs to wallet: {err:#}"
             ));

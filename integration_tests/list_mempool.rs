@@ -18,7 +18,7 @@ use bitcoin::Amount;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
+use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -58,12 +58,12 @@ async fn list_mempool_task(
     let mut enforcer_post_setup =
         setup(&bin_paths.others, res_tx.clone()).await?;
     let mut sidechain = PostSetup::setup(
-        Init::new(bin_paths.thunder()?.clone()),
+        Init::new(bin_paths.coinshift()?.clone()),
         &enforcer_post_setup,
         res_tx,
     )
     .await?;
-    tracing::info!("Setup thunder node successfully");
+    tracing::info!("Setup coinshift node successfully");
 
     tracing::debug!("Checking that a fresh mempool is empty");
     anyhow::ensure!(sidechain.rpc_client.list_mempool().await?.is_empty());

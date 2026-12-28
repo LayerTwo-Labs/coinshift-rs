@@ -13,15 +13,18 @@ use sneed::{
 
 use crate::{
     types::{
-        Accumulator, Address, AmountOverflowError, AmountUnderflowError,
-        Authorized, AuthorizedTransaction, BlockHash, Body, FilledTransaction,
+        Accumulator, AccumulatorDiff, Address, AmountOverflowError,
+        AmountUnderflowError, Authorized, AuthorizedTransaction, BlockHash,
+        BlockIndexEvents, Body, Coinbase, CoinbaseTxid, FilledTransaction,
         GetAddress, GetValue, Header, InPoint, M6id, MerkleRoot, OutPoint,
-        OutPointKey, Output, PointedOutput, PointedOutputRef, SpentOutput,
-        Transaction, UtreexoNodeHash, UtreexoProof, VERSION, Version,
+        OutPointKey, Output, ParentChainType, PointedOutput, PointedOutputRef,
+        SpentOutput, Swap, SwapId, SwapReservation, SwapState, SwapTxId,
+        Transaction, TxData, UtreexoNodeHash, UtreexoProof, VERSION, Version,
         WithdrawalBundle, WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
         proto::mainchain::TwoWayPegData,
-        state::{TwoWayPegEvent, WithdrawalBundleInfo},
+        state::WithdrawalBundleInfo,
+        transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
     },
     util::Watchable,
 };
@@ -29,12 +32,38 @@ use crate::{
 mod block;
 mod error;
 mod rollback;
+mod swap;
 mod two_way_peg_data;
 
 pub use error::Error;
 use rollback::RollBack;
 
+/// Gap (in sidechain blocks) between an unsuccessful withdrawal bundle
+/// (one that failed, or a stale pending bundle that was dropped without
+/// being submitted) and the construction of the next bundle.
+/// Also used as the submission timeout for pending bundles.
 pub const WITHDRAWAL_BUNDLE_FAILURE_GAP: u32 = 4;
+
+/// Diagnostic information about a swap entry in the database
+#[derive(Debug, Clone)]
+pub struct SwapDiagnostic {
+    pub swap_id: SwapId,
+    /// Whether the swap entry exists in the database
+    pub exists: bool,
+    /// Whether the swap data is corrupted (cannot be deserialized)
+    pub corrupted: bool,
+    /// Whether the swap can be successfully deserialized
+    pub can_deserialize: bool,
+    /// The swap data if it can be deserialized
+    pub swap: Option<Swap>,
+    /// Error message if there was an issue
+    pub error: Option<String>,
+}
+
+/// Reversal record for a single swap expired during a block connect: the
+/// swap's id, its state immediately before expiry, and the outputs the expiry
+/// unlocked.
+pub type ExpiredSwapReversal = (SwapId, SwapState, Vec<OutPoint>);
 
 /// Prevalidated block data containing computed values from validation
 /// to avoid redundant computation during connection
@@ -51,17 +80,42 @@ pub struct PrevalidatedBlock {
 
 #[derive(Clone)]
 pub struct State {
-    /// Current tip
-    tip: DatabaseUnique<UnitKey, SerdeBincode<BlockHash>>,
+    /// Coin movements that no block body carries, keyed by the height of the
+    /// block that applied them
+    block_index_events:
+        DatabaseUnique<SerdeBincode<u32>, SerdeBincode<BlockIndexEvents>>,
+    /// Sidechain heights for each coinbase txid
+    pub coinbase_height:
+        DatabaseUnique<SerdeBincode<CoinbaseTxid>, SerdeBincode<u32>>,
+    /// deposit blocks and the height at which they were applied, keyed sequentially
+    pub deposit_blocks: DatabaseUnique<
+        SerdeBincode<u32>,
+        SerdeBincode<(bitcoin::BlockHash, u32)>,
+    >,
+    /// Mainchain heights for each deposit txid
+    pub deposit_mainchain_height:
+        DatabaseUnique<SerdeBincode<bitcoin::Txid>, SerdeBincode<u32>>,
+    /// Dropped pending withdrawal bundles (most recent last)
+    dropped_withdrawal_bundles:
+        DatabaseUnique<UnitKey, SerdeBincode<RollBack<M6id>>>,
     /// Current height
     height: DatabaseUnique<UnitKey, SerdeBincode<u32>>,
-    pub utxos: DatabaseUnique<OutPointKey, SerdeBincode<Output>>,
-    pub stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
-    /// Pending withdrawal bundle. MUST exist in withdrawal_bundles
-    pub pending_withdrawal_bundle: DatabaseUnique<UnitKey, SerdeBincode<M6id>>,
     /// Latest failed (known) withdrawal bundle
     latest_failed_withdrawal_bundle:
         DatabaseUnique<UnitKey, SerdeBincode<RollBack<M6id>>>,
+    /// Pending withdrawal bundle. MUST exist in withdrawal_bundles
+    pub pending_withdrawal_bundle: DatabaseUnique<UnitKey, SerdeBincode<M6id>>,
+    pub stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
+    /// Current tip
+    tip: DatabaseUnique<UnitKey, SerdeBincode<BlockHash>>,
+    pub utreexo_accumulator: DatabaseUnique<UnitKey, SerdeBincode<Accumulator>>,
+    pub utxos: DatabaseUnique<OutPointKey, SerdeBincode<Output>>,
+    _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
+    /// withdrawal bundle event blocks and the height at which they were applied, keyed sequentially
+    pub withdrawal_bundle_event_blocks: DatabaseUnique<
+        SerdeBincode<u32>,
+        SerdeBincode<(bitcoin::BlockHash, u32)>,
+    >,
     /// Withdrawal bundles and their status.
     /// Some withdrawal bundles may be unknown.
     /// in which case they are `None`.
@@ -69,67 +123,82 @@ pub struct State {
         SerdeBincode<M6id>,
         SerdeBincode<(WithdrawalBundleInfo, RollBack<WithdrawalBundleStatus>)>,
     >,
-    /// deposit blocks and the height at which they were applied, keyed sequentially
-    pub deposit_blocks: DatabaseUnique<
-        SerdeBincode<u32>,
-        SerdeBincode<(bitcoin::BlockHash, u32)>,
+    /// All swaps
+    pub swaps: DatabaseUnique<SerdeBincode<SwapId>, SerdeBincode<Swap>>,
+    /// Lookup swap by parent chain and L1 transaction ID
+    pub swaps_by_l1_txid: DatabaseUnique<
+        SerdeBincode<(ParentChainType, SwapTxId)>,
+        SerdeBincode<SwapId>,
     >,
-    /// withdrawal bundle event blocks and the height at which they were applied, keyed sequentially
-    pub withdrawal_bundle_event_blocks: DatabaseUnique<
+    /// Lookup all swaps for a recipient address
+    pub swaps_by_recipient:
+        DatabaseUnique<SerdeBincode<Address>, SerdeBincode<Vec<SwapId>>>,
+    /// Tracks which outputs are locked to which swap
+    pub locked_swap_outputs: DatabaseUnique<OutPointKey, SerdeBincode<SwapId>>,
+    /// Reversal data for swap expiries applied during block connect, keyed by
+    /// the block height. For each swap expired at that height, records its
+    /// state before expiry and the outputs that were unlocked, so a disconnect
+    /// can restore the pre-expiry (locked + non-`Cancelled`) state.
+    pub expired_swaps: DatabaseUnique<
         SerdeBincode<u32>,
-        SerdeBincode<(bitcoin::BlockHash, u32)>,
+        SerdeBincode<Vec<ExpiredSwapReversal>>,
     >,
-    /// Coin movements that no block body carries, keyed by the height that
-    /// applied them, in the order the node applied them
-    two_way_peg_events:
-        DatabaseUnique<SerdeBincode<u32>, SerdeBincode<Vec<TwoWayPegEvent>>>,
-    pub utreexo_accumulator: DatabaseUnique<UnitKey, SerdeBincode<Accumulator>>,
-    _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
+    /// On-chain reservations of open swaps, from `TxData::SwapAccept`.
+    ///
+    /// Consensus state: written only by block connect/disconnect and rebuilt by
+    /// `reconstruct_swaps`. Every node derives identical contents from the same
+    /// blocks, which is what lets claim validation enforce a payout target for
+    /// open swaps.
+    pub swap_reservations:
+        DatabaseUnique<SerdeBincode<SwapId>, SerdeBincode<SwapReservation>>,
 }
 
 impl State {
-    pub const NUM_DBS: u32 = 12;
+    pub const NUM_DBS: u32 = 21;
 
     pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
-        let tip = DatabaseUnique::create(env, &mut rwtxn, "tip")
-            .map_err(EnvError::from)?;
-        let height = DatabaseUnique::create(env, &mut rwtxn, "height")
-            .map_err(EnvError::from)?;
-        let utxos = DatabaseUnique::create(env, &mut rwtxn, "utxos")
-            .map_err(EnvError::from)?;
-        let stxos = DatabaseUnique::create(env, &mut rwtxn, "stxos")
-            .map_err(EnvError::from)?;
-        let pending_withdrawal_bundle = DatabaseUnique::create(
+        let block_index_events =
+            DatabaseUnique::create(env, &mut rwtxn, "block_index_events")
+                .map_err(EnvError::from)?;
+        let coinbase_height =
+            DatabaseUnique::create(env, &mut rwtxn, "coinbase_height")
+                .map_err(EnvError::from)?;
+        let deposit_blocks =
+            DatabaseUnique::create(env, &mut rwtxn, "deposit_blocks")
+                .map_err(EnvError::from)?;
+        let deposit_mainchain_height =
+            DatabaseUnique::create(env, &mut rwtxn, "deposit_mainchain_height")
+                .map_err(EnvError::from)?;
+        let dropped_withdrawal_bundles = DatabaseUnique::create(
             env,
             &mut rwtxn,
-            "pending_withdrawal_bundle",
+            "dropped_withdrawal_bundles",
         )
         .map_err(EnvError::from)?;
+        let height = DatabaseUnique::create(env, &mut rwtxn, "height")
+            .map_err(EnvError::from)?;
         let latest_failed_withdrawal_bundle = DatabaseUnique::create(
             env,
             &mut rwtxn,
             "latest_failed_withdrawal_bundle",
         )
         .map_err(EnvError::from)?;
-        let withdrawal_bundles =
-            DatabaseUnique::create(env, &mut rwtxn, "withdrawal_bundles")
-                .map_err(EnvError::from)?;
-        let deposit_blocks =
-            DatabaseUnique::create(env, &mut rwtxn, "deposit_blocks")
-                .map_err(EnvError::from)?;
-        let withdrawal_bundle_event_blocks = DatabaseUnique::create(
+        let pending_withdrawal_bundle = DatabaseUnique::create(
             env,
             &mut rwtxn,
-            "withdrawal_bundle_event_blocks",
+            "pending_withdrawal_bundle",
         )
         .map_err(EnvError::from)?;
-        let two_way_peg_events =
-            DatabaseUnique::create(env, &mut rwtxn, "two_way_peg_events")
-                .map_err(EnvError::from)?;
+        let stxos = DatabaseUnique::create(env, &mut rwtxn, "stxos")
+            .map_err(EnvError::from)?;
+        let tip = DatabaseUnique::create(env, &mut rwtxn, "tip")
+            .map_err(EnvError::from)?;
         let utreexo_accumulator =
             DatabaseUnique::create(env, &mut rwtxn, "utreexo_accumulator")
                 .map_err(EnvError::from)?;
+        let utxos = DatabaseUnique::create(env, &mut rwtxn, "utxos")
+            .map_err(EnvError::from)?;
         let version = DatabaseUnique::create(env, &mut rwtxn, "state_version")
             .map_err(EnvError::from)?;
         match version.try_get(&rwtxn, &())? {
@@ -137,7 +206,7 @@ impl State {
                 if db_version
                     < Version {
                         major: 0,
-                        minor: 18,
+                        minor: 19,
                         patch: 0,
                     } =>
             {
@@ -149,35 +218,96 @@ impl State {
             Some(_) => (),
             None => version.put(&mut rwtxn, &(), &*VERSION)?,
         };
+        let withdrawal_bundle_event_blocks = DatabaseUnique::create(
+            env,
+            &mut rwtxn,
+            "withdrawal_bundle_event_blocks",
+        )
+        .map_err(EnvError::from)?;
+        let withdrawal_bundles =
+            DatabaseUnique::create(env, &mut rwtxn, "withdrawal_bundles")
+                .map_err(EnvError::from)?;
+        let swaps = DatabaseUnique::create(env, &mut rwtxn, "swaps")
+            .map_err(EnvError::from)?;
+        let swap_reservations =
+            DatabaseUnique::create(env, &mut rwtxn, "swap_reservations")
+                .map_err(EnvError::from)?;
+        let swaps_by_l1_txid =
+            DatabaseUnique::create(env, &mut rwtxn, "swaps_by_l1_txid")
+                .map_err(EnvError::from)?;
+        let swaps_by_recipient =
+            DatabaseUnique::create(env, &mut rwtxn, "swaps_by_recipient")
+                .map_err(EnvError::from)?;
+        let locked_swap_outputs =
+            DatabaseUnique::create(env, &mut rwtxn, "locked_swap_outputs")
+                .map_err(EnvError::from)?;
+        let expired_swaps =
+            DatabaseUnique::create(env, &mut rwtxn, "expired_swaps")
+                .map_err(EnvError::from)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(Self {
-            tip,
-            height,
-            utxos,
-            stxos,
-            pending_withdrawal_bundle,
-            latest_failed_withdrawal_bundle,
-            withdrawal_bundles,
+            block_index_events,
+            coinbase_height,
             deposit_blocks,
-            withdrawal_bundle_event_blocks,
-            two_way_peg_events,
+            deposit_mainchain_height,
+            dropped_withdrawal_bundles,
+            height,
+            latest_failed_withdrawal_bundle,
+            pending_withdrawal_bundle,
+            stxos,
+            tip,
             utreexo_accumulator,
+            utxos,
             _version: version,
+            withdrawal_bundle_event_blocks,
+            withdrawal_bundles,
+            swaps,
+            swaps_by_l1_txid,
+            swaps_by_recipient,
+            locked_swap_outputs,
+            expired_swaps,
+            swap_reservations,
         })
     }
 
-    /// Coin movements that the block at this height applied outside its body,
-    /// in the order the node applied them
-    pub fn get_two_way_peg_events(
+    /// Coin movements that the block at `height` applied outside its body
+    pub fn get_block_index_events(
         &self,
         rotxn: &RoTxn,
         height: u32,
-    ) -> Result<Vec<TwoWayPegEvent>, Error> {
+    ) -> Result<BlockIndexEvents, Error> {
         let events = self
-            .two_way_peg_events
+            .block_index_events
             .try_get(rotxn, &height)?
             .unwrap_or_default();
         Ok(events)
+    }
+
+    /// Add `events` after the events already stored for the block at
+    /// `height`
+    pub(crate) fn record_block_index_events(
+        &self,
+        rwtxn: &mut RwTxn,
+        height: u32,
+        events: BlockIndexEvents,
+    ) -> Result<(), Error> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut stored = self.get_block_index_events(rwtxn, height)?;
+        stored.extend(events);
+        self.block_index_events.put(rwtxn, &height, &stored)?;
+        Ok(())
+    }
+
+    /// Delete the events stored for the block at `height`
+    pub(crate) fn delete_block_index_events(
+        &self,
+        rwtxn: &mut RwTxn,
+        height: u32,
+    ) -> Result<(), Error> {
+        self.block_index_events.delete(rwtxn, &height)?;
+        Ok(())
     }
 
     pub fn try_get_tip(
@@ -422,21 +552,55 @@ impl State {
         Ok(())
     }
 
+    fn validate_tx_input_maturity(
+        &self,
+        rotxn: &RoTxn,
+        main_height: u32,
+        outpoint: &OutPoint,
+    ) -> Result<(), Error> {
+        match outpoint {
+            OutPoint::Coinbase { txid, vout: _ } => {
+                let coinbase_height = self.coinbase_height.get(rotxn, txid)?;
+                let spend_height =
+                    self.try_get_height(rotxn)?.map_or(0, |height| height + 1);
+                if let Some(height_diff) =
+                    spend_height.checked_sub(coinbase_height)
+                    && height_diff >= COINBASE_MATURITY
+                {
+                    Ok(())
+                } else {
+                    Err(error::ImmatureOutPoint::Coinbase.into())
+                }
+            }
+            OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
+                let deposit_height =
+                    self.deposit_mainchain_height.get(rotxn, txid)?;
+                if let Some(height_diff) =
+                    main_height.checked_sub(deposit_height)
+                    && height_diff >= DEPOSIT_MATURITY
+                {
+                    Ok(())
+                } else {
+                    Err(error::ImmatureOutPoint::Deposit.into())
+                }
+            }
+            OutPoint::Regular { .. }
+            | OutPoint::UnsuccessfulWithdrawal { .. } => Ok(()),
+        }
+    }
+
     pub fn validate_filled_transaction(
         &self,
+        rotxn: &RoTxn,
+        main_height: u32,
         transaction: &FilledTransaction,
     ) -> Result<bitcoin::Amount, Error> {
         let () = Self::validate_utxo_hashes(transaction)?;
         let mut value_in = bitcoin::Amount::ZERO;
         let mut value_out = bitcoin::Amount::ZERO;
         for (outpoint, _, utxo) in transaction.inputs() {
-            // a withdrawal output is committed to a bundle and can only be
-            // spent by the bundle, never by a transaction
-            if utxo.content.is_withdrawal() {
-                return Err(Error::SpendWithdrawalOutput {
-                    outpoint: *outpoint,
-                });
-            }
+            let () =
+                self.validate_tx_input_maturity(rotxn, main_height, outpoint)?;
             value_in = value_in
                 .checked_add(utxo.get_value())
                 .ok_or(AmountOverflowError)?;
@@ -458,6 +622,7 @@ impl State {
         &self,
         rotxn: &RoTxn,
         batch_verification_ctxt: &BatchVerificationContext,
+        main_height: u32,
         unconfirmed: &HashMap<OutPoint, Output>,
         transaction: &AuthorizedTransaction,
     ) -> Result<bitcoin::Amount, Error> {
@@ -466,24 +631,38 @@ impl State {
             unconfirmed,
             &transaction.transaction,
         )?;
+        let () = swap::validate_mempool_transaction(
+            self,
+            rotxn,
+            &transaction.transaction,
+            &filled_transaction,
+        )?;
+        let is_swap_claim =
+            matches!(transaction.transaction.data, TxData::SwapClaim { .. });
         for (authorization, spent_utxo) in transaction
             .authorizations
             .iter()
             .zip(filled_transaction.spent_utxos.iter())
         {
+            // A SwapPending input of a SwapClaim belongs to the swap creator
+            // but the claimer spends it. `validate_swap_claim` checks the
+            // claim, so the address check does not apply to that input.
+            if is_swap_claim && spent_utxo.content.is_swap_pending() {
+                continue;
+            }
             if authorization.get_address() != spent_utxo.address {
                 return Err(Error::WrongPubKeyForAddress);
             }
         }
-        if authorization::verify_authorized_transaction(
+        let () = authorization::verify_authorized_transaction(
             batch_verification_ctxt,
             transaction,
-        )
-        .is_err()
-        {
-            return Err(Error::Authorization);
-        }
-        let fee = self.validate_filled_transaction(&filled_transaction)?;
+        )?;
+        let fee = self.validate_filled_transaction(
+            rotxn,
+            main_height,
+            &filled_transaction,
+        )?;
         Ok(fee)
     }
 
@@ -549,21 +728,30 @@ impl State {
         &self,
         rotxn: &RoTxn,
     ) -> Result<bitcoin::Amount, Error> {
-        let mut total_deposit_utxo_value = bitcoin::Amount::ZERO;
+        // Outpoints that bring value into the sidechain: mainchain
+        // deposits, and outputs recreated from unsuccessful withdrawal
+        // bundles, which re-enter the sidechain's accounting there.
+        fn is_inflow_outpoint(outpoint: &OutPoint) -> bool {
+            matches!(
+                outpoint,
+                OutPoint::Deposit(_) | OutPoint::UnsuccessfulWithdrawal { .. }
+            )
+        }
+        let mut total_inflow_utxo_value = bitcoin::Amount::ZERO;
         self.utxos
             .iter(rotxn)
             .map_err(DbError::from)?
             .map_err(|err| DbError::from(err).into())
             .for_each(|(outpoint_key, output)| {
                 let outpoint: OutPoint = outpoint_key.into();
-                if let OutPoint::Deposit(_) = outpoint {
-                    total_deposit_utxo_value = total_deposit_utxo_value
+                if is_inflow_outpoint(&outpoint) {
+                    total_inflow_utxo_value = total_inflow_utxo_value
                         .checked_add(output.get_value())
                         .ok_or(AmountOverflowError)?;
                 }
                 Ok::<_, Error>(())
             })?;
-        let mut total_deposit_stxo_value = bitcoin::Amount::ZERO;
+        let mut total_inflow_stxo_value = bitcoin::Amount::ZERO;
         let mut total_withdrawal_stxo_value = bitcoin::Amount::ZERO;
         self.stxos
             .iter(rotxn)
@@ -571,8 +759,8 @@ impl State {
             .map_err(|err| DbError::from(err).into())
             .for_each(|(outpoint_key, spent_output)| {
                 let outpoint: OutPoint = outpoint_key.into();
-                if let OutPoint::Deposit(_) = outpoint {
-                    total_deposit_stxo_value = total_deposit_stxo_value
+                if is_inflow_outpoint(&outpoint) {
+                    total_inflow_stxo_value = total_inflow_stxo_value
                         .checked_add(spent_output.output.get_value())
                         .ok_or(AmountOverflowError)?;
                 }
@@ -584,24 +772,34 @@ impl State {
                 Ok::<_, Error>(())
             })?;
 
-        let total_wealth: bitcoin::Amount = total_deposit_utxo_value
-            .checked_add(total_deposit_stxo_value)
+        let total_wealth: bitcoin::Amount = total_inflow_utxo_value
+            .checked_add(total_inflow_stxo_value)
             .ok_or(AmountOverflowError)?
             .checked_sub(total_withdrawal_stxo_value)
             .ok_or(AmountOverflowError)?;
         Ok(total_wealth)
     }
 
+    #[inline(always)]
     pub fn validate_block(
         &self,
         rotxn: &RoTxn,
         batch_verification_ctxt: &BatchVerificationContext,
         header: &Header,
+        prev_main_height: u32,
         body: &Body,
     ) -> Result<(bitcoin::Amount, MerkleRoot), Error> {
-        block::validate(batch_verification_ctxt, self, rotxn, header, body)
+        block::validate(
+            batch_verification_ctxt,
+            self,
+            rotxn,
+            header,
+            prev_main_height,
+            body,
+        )
     }
 
+    #[inline(always)]
     pub fn connect_block(
         &self,
         rwtxn: &mut RwTxn,
@@ -612,17 +810,27 @@ impl State {
     }
 
     /// Prevalidate a block under a read transaction, computing values reused on connect.
+    #[inline(always)]
     pub fn prevalidate_block(
         &self,
         rotxn: &RoTxn,
         batch_verification_ctxt: &BatchVerificationContext,
         header: &Header,
+        prev_main_height: u32,
         body: &Body,
     ) -> Result<PrevalidatedBlock, Error> {
-        block::prevalidate(batch_verification_ctxt, self, rotxn, header, body)
+        block::prevalidate(
+            batch_verification_ctxt,
+            self,
+            rotxn,
+            header,
+            prev_main_height,
+            body,
+        )
     }
 
     /// Connect a block using prevalidated data to avoid recomputation.
+    #[inline(always)]
     pub fn connect_prevalidated_block(
         &self,
         rwtxn: &mut RwTxn,
@@ -633,34 +841,71 @@ impl State {
         block::connect_prevalidated(self, rwtxn, header, body, prevalidated)
     }
 
-    /// Convenience: prevalidate then connect using the same write transaction.
+    /// Convenience: prevalidate then connect using the same write
+    /// transaction, in production order: the block's transactions, then
+    /// the header, then withdrawal bundle construction.
+    /// 2WPD events MUST be connected BEFORE calling this function.
     pub fn apply_block(
         &self,
         rwtxn: &mut RwTxn,
         batch_verification_ctxt: &BatchVerificationContext,
         header: &Header,
+        prev_main_height: u32,
         body: &Body,
     ) -> Result<(), Error> {
         let pre = self.prevalidate_block(
             rwtxn,
             batch_verification_ctxt,
             header,
+            prev_main_height,
             body,
         )?;
         let _: MerkleRoot =
             self.connect_prevalidated_block(rwtxn, header, body, pre)?;
+        let () = self.connect_header(rwtxn, header)?;
+        let () = self.maybe_create_withdrawal_bundle(rwtxn)?;
         Ok(())
     }
 
-    pub fn disconnect_tip(
+    /// Connect a block header: update the tip, height, and coinbase
+    /// height.
+    /// MUST be applied AFTER the block's transactions, and BEFORE
+    /// withdrawal bundle construction.
+    pub fn connect_header(
+        &self,
+        rwtxn: &mut RwTxn,
+        header: &Header,
+    ) -> Result<(), Error> {
+        block::connect_header(self, rwtxn, header)
+    }
+
+    /// Disconnect the tip block's body (txs and coinbase).
+    /// The tip, height, and coinbase height are NOT rolled back here;
+    /// see `disconnect_tip_header`.
+    pub fn disconnect_tip_body(
         &self,
         rwtxn: &mut RwTxn,
         header: &Header,
         body: &Body,
     ) -> Result<(), Error> {
-        block::disconnect_tip(self, rwtxn, header, body)
+        block::disconnect_tip_body(self, rwtxn, header, body)
     }
 
+    /// Disconnect the tip block's header: roll back the coinbase
+    /// height, tip, and height.
+    /// MUST be applied AFTER disconnecting the block's transactions and
+    /// 2WPD.
+    pub fn disconnect_tip_header(
+        &self,
+        rwtxn: &mut RwTxn,
+        header: &Header,
+    ) -> Result<(), Error> {
+        block::disconnect_tip_header(self, rwtxn, header)
+    }
+
+    /// Connect 2WPD events (deposits, withdrawal bundle events, and
+    /// dropping stale pending bundles).
+    /// MUST be applied BEFORE the block's transactions.
     pub fn connect_two_way_peg_data(
         &self,
         rwtxn: &mut RwTxn,
@@ -669,12 +914,73 @@ impl State {
         two_way_peg_data::connect(self, rwtxn, two_way_peg_data)
     }
 
+    /// Disconnect 2WPD events.
+    /// MUST be applied AFTER disconnecting the block's transactions.
     pub fn disconnect_two_way_peg_data(
         &self,
         rwtxn: &mut RwTxn,
         two_way_peg_data: &TwoWayPegData,
     ) -> Result<(), Error> {
         two_way_peg_data::disconnect(self, rwtxn, two_way_peg_data)
+    }
+
+    /// Construct a new pending withdrawal bundle if due, spending the
+    /// selected withdrawal outputs.
+    /// MUST be applied AFTER the block's transactions.
+    pub fn maybe_create_withdrawal_bundle(
+        &self,
+        rwtxn: &mut RwTxn,
+    ) -> Result<(), Error> {
+        two_way_peg_data::maybe_create_withdrawal_bundle(self, rwtxn)
+    }
+
+    /// Undo a withdrawal bundle constructed at the current height,
+    /// unspending its selected outputs.
+    /// MUST be applied BEFORE disconnecting the block's transactions.
+    pub fn disconnect_withdrawal_bundle_creation(
+        &self,
+        rwtxn: &mut RwTxn,
+    ) -> Result<(), Error> {
+        two_way_peg_data::disconnect_withdrawal_bundle_creation(self, rwtxn)
+    }
+
+    /// Simulate withdrawal bundle construction at `block_height`:
+    /// compute the accumulator diff that constructing a new bundle
+    /// would produce, from the current UTXO set, the block's
+    /// transactions, and coinbase.
+    /// Read-only; used to compute header roots, which commit to the
+    /// post-events + post-txs + post-construction accumulator.
+    pub fn simulate_withdrawal_bundle_construction(
+        &self,
+        rotxn: &RoTxn,
+        block_height: u32,
+        filled_transactions: &[FilledTransaction],
+        coinbase: &Coinbase,
+        coinbase_txid: CoinbaseTxid,
+    ) -> Result<AccumulatorDiff, Error> {
+        two_way_peg_data::simulate_withdrawal_bundle_construction(
+            self,
+            rotxn,
+            block_height,
+            filled_transactions,
+            coinbase,
+            coinbase_txid,
+        )
+    }
+
+    /// Check whether a stale pending bundle would be dropped while
+    /// connecting 2WPD events at `block_height`.
+    pub fn stale_pending_bundle_drop_due(
+        &self,
+        rotxn: &RoTxn,
+        block_height: u32,
+    ) -> Result<bool, Error> {
+        let Some((_bundle, pending_height)) =
+            self.try_get_pending_withdrawal_bundle(rotxn)?
+        else {
+            return Ok(false);
+        };
+        Ok(block_height - pending_height >= WITHDRAWAL_BUNDLE_FAILURE_GAP)
     }
 }
 
@@ -689,13 +995,11 @@ impl Watchable<()> for State {
 
 #[cfg(test)]
 mod test {
-    use bitcoin::hashes::Hash as _;
-
     use crate::{
         state::State,
         types::{
-            Address, FilledTransaction, InPoint, OutPoint, OutPointKey, Output,
-            OutputContent, PointedOutputRef, SpentOutput, Transaction, hash,
+            Address, InPoint, OutPoint, OutPointKey, Output, OutputContent,
+            SpentOutput,
         },
     };
 
@@ -704,7 +1008,7 @@ mod test {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         let res = temp_dir::TempDir::with_prefix(format!(
-            "thunder-{test_name}-{}-{nanos}",
+            "coinshift-{test_name}-{}-{nanos}",
             std::process::id()
         ))?;
         Ok(res)
@@ -735,46 +1039,6 @@ mod test {
             address: addr,
             content: OutputContent::Value(bitcoin::Amount::from_sat(sats)),
         }
-    }
-
-    #[test]
-    fn cannot_spend_withdrawal_output() -> anyhow::Result<()> {
-        let (_temp_dir, _env, state) =
-            fresh_state("cannot-spend-withdrawal-output")?;
-        let main_address = {
-            let pkh = bitcoin::PubkeyHash::hash(b"test pubkey");
-            bitcoin::Address::p2pkh(pkh, bitcoin::NetworkKind::Test)
-                .into_unchecked()
-        };
-        let withdrawal = Output {
-            address: Address::ALL_ZEROS,
-            content: OutputContent::Withdrawal {
-                value: bitcoin::Amount::from_sat(1000),
-                main_fee: bitcoin::Amount::from_sat(300),
-                main_address,
-            },
-        };
-        let outpoint = OutPoint::Regular {
-            txid: [1; 32].into(),
-            vout: 0,
-        };
-        let utxo_hash = hash(&PointedOutputRef {
-            outpoint,
-            output: &withdrawal,
-        });
-        let tx = FilledTransaction {
-            transaction: Transaction {
-                inputs: vec![(outpoint, utxo_hash)].into(),
-                outputs: vec![value_output(Address::ALL_ZEROS, 1300)].into(),
-                ..Default::default()
-            },
-            spent_utxos: vec![withdrawal],
-        };
-        assert!(matches!(
-            state.validate_filled_transaction(&tx),
-            Err(crate::state::Error::SpendWithdrawalOutput { .. })
-        ));
-        Ok(())
     }
 
     #[test]
