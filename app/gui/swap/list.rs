@@ -338,7 +338,7 @@ impl SwapList {
                 if search_lower.is_empty() {
                     return true;
                 }
-                let id_hex = hex::encode(swap.id.0);
+                let id_hex = const_hex::encode(swap.id.0);
                 id_hex.contains(&search_lower)
             })
             .collect();
@@ -451,7 +451,7 @@ impl SwapList {
                         }
 
                         // Col 2: Swap ID (truncated)
-                        let id_hex = hex::encode(swap.id.0);
+                        let id_hex = const_hex::encode(swap.id.0);
                         let short_id = &id_hex[..10.min(id_hex.len())];
                         ui.label(
                             egui::RichText::new(format!("{}...", short_id))

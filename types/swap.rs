@@ -6,7 +6,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{Address, BlockHash};
+use crate::{Address, BlockHash};
 
 /// 32-byte swap identifier
 #[derive(
@@ -65,7 +65,7 @@ impl SwapId {
 
 impl std::fmt::Display for SwapId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", hex::encode(self.0))
+        write!(f, "{}", const_hex::encode(self.0))
     }
 }
 
@@ -402,7 +402,7 @@ impl SwapTxId {
                 s.len()
             ));
         }
-        let bytes = hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
+        let bytes = const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
         if bytes.len() != 32 {
             return Err(format!(
                 "Decoded L1 txid must be 32 bytes, got {}",
@@ -422,7 +422,7 @@ impl SwapTxId {
                 s.len()
             ));
         }
-        let bytes = hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
+        let bytes = const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
         if bytes.len() != 32 {
             return Err(format!(
                 "Decoded L1 txid must be 32 bytes, got {}",
@@ -447,22 +447,22 @@ impl SwapTxId {
     /// Hex encoding in **canonical** order (for display and user-facing APIs).
     pub fn to_hex(&self) -> String {
         match self {
-            Self::Hash32(hash) => hex::encode(hash),
-            Self::Hash(bytes) => hex::encode(bytes),
+            Self::Hash32(hash) => const_hex::encode(hash),
+            Self::Hash(bytes) => const_hex::encode(bytes),
         }
     }
 
     /// Hex encoding in **RPC** order (for Bitcoin Core getrawtransaction, etc.).
     pub fn to_hex_rpc(&self) -> String {
         match self {
-            Self::Hash32(hash) => hex::encode(reversed_32(hash)),
+            Self::Hash32(hash) => const_hex::encode(reversed_32(hash)),
             Self::Hash(bytes) if bytes.len() == 32 => {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(bytes);
                 reverse_32(&mut arr);
-                hex::encode(arr)
+                const_hex::encode(arr)
             }
-            Self::Hash(bytes) => hex::encode(bytes),
+            Self::Hash(bytes) => const_hex::encode(bytes),
         }
     }
 }

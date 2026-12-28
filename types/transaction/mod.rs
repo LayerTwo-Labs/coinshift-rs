@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 
 use bitcoin::amount::CheckedSum;
-use borsh::{self, BorshSerialize};
+use borsh::{self, BorshDeserialize, BorshSerialize};
 use rustreexo::accumulator::proof::Proof as UtreexoProof;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -15,6 +15,7 @@ use crate::{
         hash_with_scratch_buffer,
     },
     schema,
+    swap::ParentChainType,
 };
 
 pub mod inputs;
@@ -35,6 +36,76 @@ pub trait GetAddress {
 
 pub trait GetValue {
     fn get_value(&self) -> bitcoin::Amount;
+}
+
+/// Transaction data for different transaction types
+#[derive(
+    BorshSerialize,
+    BorshDeserialize,
+    Clone,
+    Debug,
+    Default,
+    Deserialize,
+    Eq,
+    PartialEq,
+    Serialize,
+)]
+pub enum TxData {
+    /// Regular transaction (no special data)
+    #[default]
+    Regular,
+    /// Swap creation transaction
+    SwapCreate {
+        swap_id: [u8; 32],
+        parent_chain: ParentChainType,
+        l1_txid_bytes: Vec<u8>,
+        required_confirmations: u32,
+        /// L2 recipient address. None means open swap (anyone can fill)
+        l2_recipient: Option<Address>,
+        l2_amount: u64,
+        l1_recipient_address: String,
+        l1_amount: u64,
+    },
+    /// Swap claim transaction
+    SwapClaim {
+        swap_id: [u8; 32],
+        /// L2 address of the claimer (required for open swaps)
+        l2_claimer_address: Option<Address>,
+        proof_data: Option<Vec<u8>>,
+    },
+    /// Reserve an open swap for a claimer, on-chain, *before* they pay on L1.
+    ///
+    /// This is what makes an open swap claimable safely: it records which L2
+    /// address is entitled to the escrow in block data every node can see,
+    /// rather than in node-local state. The ordering matters — the reservation
+    /// must precede the L1 payment, so that there is nothing to front-run. An
+    /// attacker who reserves first has only reserved it; they still cannot
+    /// claim without paying on L1, the honest filler sees the reservation and
+    /// does not pay, and the reservation lapses.
+    ///
+    /// Must be appended last: borsh encodes the variant index, so inserting
+    /// above would renumber `SwapCreate` / `SwapClaim`.
+    SwapAccept {
+        swap_id: [u8; 32],
+        /// L2 address that will be entitled to claim. The transaction must
+        /// spend an input owned by this address, which proves control of it.
+        l2_claimer_address: Address,
+    },
+}
+
+// Manual ToSchema implementation for TxData
+impl utoipa::ToSchema for TxData {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("TxData")
+    }
+}
+
+impl utoipa::PartialSchema for TxData {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::Schema> {
+        utoipa::openapi::RefOr::T(utoipa::openapi::Schema::Object(
+            utoipa::openapi::Object::with_type(utoipa::openapi::Type::String),
+        ))
+    }
 }
 
 /// Reference to a tx input.
@@ -65,6 +136,8 @@ pub struct Transaction {
     #[schema(value_type = schema::UtreexoProof)]
     pub proof: UtreexoProof,
     pub outputs: Outputs,
+    /// Transaction data (swap operations, etc.)
+    pub data: TxData,
 }
 
 impl Transaction {
@@ -108,16 +181,19 @@ impl Transaction {
             inputs,
             proof: _,
             outputs,
+            data,
         } = self;
         // Borsh encoding for hashing
         #[derive(BorshSerialize)]
         struct HashComponents {
             inputs_commitment: InputsMerkleRoot,
             outputs_commitment: OutputsMerkleRoot,
+            data_commitment: Hash,
         }
         let res = hash_with_scratch_buffer(&HashComponents {
             inputs_commitment: inputs.compute_merkle_root(),
             outputs_commitment: outputs.compute_merkle_root()?,
+            data_commitment: hash_with_scratch_buffer(data),
         });
         Ok(res.into())
     }

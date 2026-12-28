@@ -15,11 +15,11 @@ use bitcoin::Amount;
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
-use thunder::types::{
+use coinshift::types::{
     BlockIndex, BlockIndexTx, GetValue as _, OutPoint,
     transaction::outpoint::DEPOSIT_MATURITY,
 };
-use thunder_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
+use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -61,7 +61,7 @@ async fn block_index_task(
         .setup(Mode::Mempool, setup_opts, res_tx.clone())
         .await?;
     let mut sidechain = PostSetup::setup(
-        Init::new(bin_paths.thunder()?.clone()),
+        Init::new(bin_paths.coinshift()?.clone()),
         &enforcer_post_setup,
         res_tx,
     )

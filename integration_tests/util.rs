@@ -8,22 +8,22 @@ use bip300301_enforcer_integration_tests::util::{
     AbortOnDrop, BinPaths as EnforcerBinPaths, OnceLockExt as _, VarError,
     spawn_command_with_args,
 };
-use thunder::types::Network;
+use coinshift::types::Network;
 
 #[derive(Clone, Debug, Default)]
 pub struct BinPaths {
-    thunder: OnceLock<PathBuf>,
+    coinshift: OnceLock<PathBuf>,
     pub others: EnforcerBinPaths,
 }
 
 impl BinPaths {
-    pub fn thunder(&self) -> Result<&PathBuf, VarError> {
-        self.thunder.get_or_try_init_from_env("THUNDER_APP")
+    pub fn coinshift(&self) -> Result<&PathBuf, VarError> {
+        self.coinshift.get_or_try_init_from_env("COINSHIFT_APP")
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct ThunderApp {
+pub struct CoinshiftApp {
     pub path: PathBuf,
     pub data_dir: PathBuf,
     pub log_level: Option<tracing::Level>,
@@ -37,7 +37,7 @@ pub struct ThunderApp {
     pub rpc_port: u16,
 }
 
-impl ThunderApp {
+impl CoinshiftApp {
     pub fn spawn_command_with_args<Env, Arg, Envs, Args, F>(
         &self,
         envs: Envs,

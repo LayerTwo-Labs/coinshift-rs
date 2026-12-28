@@ -6,7 +6,7 @@ use std::sync::{
 use clap::Parser;
 use eframe::egui::{
     self, Key, KeyboardShortcut, Modifiers, ScrollArea, TextEdit, TextStyle,
-    Widget as _,
+    TopBottomPanel, Widget as _,
 };
 
 use crate::{
@@ -72,7 +72,6 @@ impl ConsoleLogs {
             timeout: None,
             command,
             verbose: false,
-            log_level: tracing::Level::INFO,
         };
         app.runtime.spawn({
             let running_command = self.running_command.clone();
@@ -90,7 +89,7 @@ impl ConsoleLogs {
     }
 
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        egui::Panel::bottom("command_input").show(ui, |ui| {
+        TopBottomPanel::bottom("command_input").show_inside(ui, |ui| {
             let command_input = TextEdit::multiline(&mut self.command_input)
                 .font(TextStyle::Monospace)
                 .desired_width(f32::INFINITY)

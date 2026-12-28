@@ -141,13 +141,17 @@ fn create_withdrawal(
     mainchain_fee: bitcoin::Amount,
 ) -> anyhow::Result<()> {
     let accumulator = app.node.get_tip_accumulator()?;
+    let (spend_height, main_height) = app.node.get_spend_heights()?;
     let tx = app.wallet.create_withdrawal(
         &accumulator,
+        spend_height,
+        main_height,
         app.spend_zero_conf_change,
         mainchain_address,
         amount,
         mainchain_fee,
         fee,
+        |outpoint| app.is_output_locked_to_swap(outpoint),
     )?;
     app.sign_and_send(tx)?;
     Ok(())
@@ -290,16 +294,16 @@ pub(super) struct Transfer {
 
 impl Transfer {
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        egui::Panel::left("deposit")
-            .exact_size(ui.available_width() / 2.)
+        egui::SidePanel::left("deposit")
+            .exact_width(ui.available_width() / 2.)
             .resizable(false)
-            .show(ui, |ui| {
+            .show_inside(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading("Deposit");
                     self.deposit.show(app, ui);
                 })
             });
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.heading("Withdrawal");
                 self.withdrawal.show(app, ui);

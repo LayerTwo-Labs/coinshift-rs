@@ -4,7 +4,7 @@ use std::{collections::HashSet, num::NonZeroUsize};
 
 use borsh::BorshSerialize;
 use serde::{Deserialize, Serialize};
-use thunder_types::Block;
+use coinshift_types::Block;
 
 use crate::{
     net::peer::{PeerState, PeerStateId},
@@ -15,20 +15,18 @@ pub const MAGIC_BYTES_LEN: usize = 4;
 
 pub type MagicBytes = [u8; MAGIC_BYTES_LEN];
 
-// First 4 bytes are the US-TTY (LSB Left) Baudot–Murray code for "THNDR".
+// First 25 bits are the US-TTY Baudot–Murray code for "SHIFT".
 // The least significant bits of the 4th byte encode the network
 // identifier.
 pub const fn magic_bytes(network: Network) -> MagicBytes {
     const PREFIX: [u8; 4] =
-        [0b1000_0101, 0b0001_1000, 0b1001_0101, 0b0000_0000];
+        [0b0010_1101, 0b0000_1100, 0b1101_1000, 0b0000_0000];
     const fn network_identifier(network: Network) -> u8 {
         match network {
             Network::Regtest => 0b0000_0000,
             Network::Signet => 0b0000_0001,
-            Network::Forknet => 0b0000_0010,
             // Network::Alphanet => 0b0000_0011,
-            // Network::Betanet => 0b0000_0100,
-            Network::Mainnet => 0b0000_0101,
+            Network::Betanet => 0b0000_0100,
         }
     }
     let mut res = PREFIX;

@@ -27,6 +27,7 @@ utoipa = { workspace = true, features = ["macros", "non_strict_integers"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+bincode = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 
 [features]
@@ -35,16 +36,16 @@ default = []
 heed = ["dep:heed"]
 
 [lib]
-name = "thunder_types"
+name = "coinshift_types"
 path = "lib.rs"
 
 [lints]
 workspace = true
 
 [package]
-name = "thunder_types"
+name = "coinshift_types"
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 version.workspace = true

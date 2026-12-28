@@ -40,11 +40,6 @@ where
     type TransportBodyError = <T::ResponseBody as tonic::codegen::Body>::Error;
 }
 
-/// The response future of a transport, named so that `where` clauses bounding
-/// it stay on one line.
-pub type TransportFuture<T> =
-    <T as tonic::client::GrpcService<tonic::body::Body>>::Future;
-
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
@@ -301,9 +296,6 @@ pub mod mainchain {
     use super::common::{ConsensusHex, ReverseHex};
     use crate::types::{M6id, Output, OutputContent, THIS_SIDECHAIN};
 
-    // `async_trait` marks the generated service methods `#[must_use]`, and
-    // they return a boxed future that is already `#[must_use]`.
-    #[allow(clippy::double_must_use)]
     pub mod generated {
         tonic::include_proto!("cusf.mainchain.v1");
     }
@@ -1318,39 +1310,6 @@ pub mod mainchain {
                 })
                 .boxed();
             Ok(event_stream)
-        }
-    }
-
-    #[derive(Clone, Debug)]
-    #[repr(transparent)]
-    pub struct BlockProducerClient<T>(
-        pub generated::block_producer_service_client::BlockProducerServiceClient<T>,
-    );
-
-    impl<T> BlockProducerClient<T>
-    where
-        T: super::Transport,
-    {
-        pub fn new(inner: T) -> Self {
-            Self(generated::block_producer_service_client::BlockProducerServiceClient::<T>::new(inner))
-        }
-
-        /// Give a withdrawal bundle to the block producer, which proposes it
-        /// as an M3.
-        pub async fn propose_withdrawal_bundle(
-            &mut self,
-            transaction: &Transaction,
-        ) -> Result<(), super::Error> {
-            let request = generated::ProposeWithdrawalBundleRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
-                transaction: Some(bitcoin::consensus::serialize(transaction)),
-            };
-            let generated::ProposeWithdrawalBundleResponse {} = self
-                .0
-                .propose_withdrawal_bundle(request)
-                .await?
-                .into_inner();
-            Ok(())
         }
     }
 

@@ -1,8 +1,8 @@
 [package]
-name = "thunder_app_cli"
+name = "coinshift_app_cli"
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 version.workspace = true
 
@@ -10,13 +10,16 @@ version.workspace = true
 anyhow = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
+coinshift = { path = "../lib" }
+const-hex = { workspace = true }
+dirs = { workspace = true }
 http = { workspace = true }
 jsonrpsee = { workspace = true, features = ["http-client"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
-thunder_app_rpc_api = { path = "../rpc-api" }
-thunder_types = { path = "../types" }
+coinshift_app_rpc_api = { path = "../rpc-api" }
+coinshift_types = { path = "../types" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -28,9 +31,9 @@ uuid = { workspace = true, features = ["v4"] }
 workspace = true
 
 [lib]
-name = "thunder_app_cli_lib"
+name = "coinshift_app_cli_lib"
 path = "lib.rs"
 
 [[bin]]
-name = "thunder_app_cli"
+name = "coinshift_app_cli"
 path = "main.rs"

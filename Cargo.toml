@@ -9,9 +9,9 @@ authors = [
     "Nikita Chashchinskii <nikita.chashchinskii@gmail.com>",
 ]
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE.txt"
 publish = false
-version = "0.19.4"
+version = "0.14.8"
 
 [workspace.dependencies]
 anyhow = "1.0.72"
@@ -49,6 +49,7 @@ poll-promise = "0.3.0"
 prost = "0.14.1"
 prost-build = "0.14.1"
 prost-types = "0.14.1"
+reqwest = "0.12"
 protox = "0.9.0"
 quinn = "0.11.6"
 # needs to line up with version required by frost-core

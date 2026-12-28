@@ -21,5 +21,5 @@ passing a test name after `--` to run a single test.
 An env file is only a convenience: setting the variables in the environment
 works just as well, and variables that are already set take precedence over
 `integrationtests.env`. To load a different env file, point
-`THUNDER_INTEGRATION_TEST_ENV` at it. An example is provided
+`COINSHIFT_INTEGRATION_TEST_ENV` at it. An example is provided
 [here](/integration_tests/example.env).

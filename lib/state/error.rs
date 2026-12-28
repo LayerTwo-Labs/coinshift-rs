@@ -6,8 +6,8 @@ use transitive::Transitive;
 
 use crate::types::{
     AmountOverflowError, AmountUnderflowError, BlockHash,
-    ComputeMerkleRootError, M6id, MerkleRoot, OutPoint, Txid, UtreexoError,
-    Version, WithdrawalBundleError, authorization,
+    ComputeMerkleRootError, M6id, MerkleRoot, OutPoint, SwapId, Txid,
+    UtreexoError, Version, WithdrawalBundleError, authorization,
 };
 
 #[derive(Debug, Error)]
@@ -234,4 +234,19 @@ pub enum Error {
     WrongPubKeyForAddress,
     #[error(transparent)]
     WithdrawalBundle(#[from] WithdrawalBundleError),
+    #[error("Swap not found: {swap_id}")]
+    SwapNotFound { swap_id: SwapId },
+    #[error("Only the swap creator can cancel or delete this swap")]
+    SwapNotCreator,
+    #[error("Invalid transaction: {0}")]
+    InvalidTransaction(String),
+    #[error(
+        "L1 txid already used by another swap: {existing_swap_id} (requested for {swap_id})"
+    )]
+    L1TxidAlreadyUsed {
+        swap_id: SwapId,
+        existing_swap_id: SwapId,
+    },
+    #[error(transparent)]
+    ParentChainRpc(#[from] crate::parent_chain_rpc::Error),
 }

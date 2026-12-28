@@ -6,14 +6,14 @@ use std::{
     sync::LazyLock,
 };
 
-use clap::{Arg, Parser};
-use thunder::types::{Network, THIS_SIDECHAIN};
+use clap::{Arg, Parser, Subcommand};
+use coinshift::types::{Network, THIS_SIDECHAIN};
 
 use crate::util::saturating_pred_level;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub add_peers: HashSet<thunder::types::net::PeerAddress>,
+    pub add_peers: HashSet<coinshift::types::net::PeerAddress>,
     pub datadir: PathBuf,
     pub headless: bool,
     /// If None, logging to file should be disabled.
@@ -25,7 +25,7 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network: Network,
-    pub network_magic_override: Option<thunder::net::peer_message::MagicBytes>,
+    pub network_magic_override: Option<coinshift::net::peer_message::MagicBytes>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
@@ -104,7 +104,7 @@ static DEFAULT_DATA_DIR: LazyLock<Option<PathBuf>> =
             tracing::warn!("Failed to resolve default data dir");
             None
         }
-        Some(data_dir) => Some(data_dir.join("thunder")),
+        Some(data_dir) => Some(data_dir.join("coinshift")),
     });
 
 const DEFAULT_NET_ADDR: SocketAddr =
@@ -177,6 +177,21 @@ impl clap::Args for DatadirArg {
     }
 }
 
+/// Optional subcommand: init writes L1 config and exits.
+#[derive(Clone, Debug, Subcommand)]
+pub(super) enum AppSubcommand {
+    /// Write L1 RPC config (Bitcoin Signet and/or Bitcoin Cash Testnet4) and exit.
+    /// Does not start the app. Use before first run or to update L1 config from CLI.
+    Init {
+        /// Enable Bitcoin Signet (predefined: localhost:38332)
+        #[arg(long)]
+        l1_signet: bool,
+        /// Enable Bitcoin Cash Testnet4 (predefined: 173.230.135.236:28332)
+        #[arg(long)]
+        l1_bch_testnet4: bool,
+    },
+}
+
 #[inline(always)]
 fn parse_network_magic(s: &str) -> Result<[u8; 4], const_hex::FromHexError> {
     const_hex::decode_to_array(s)
@@ -185,11 +200,19 @@ fn parse_network_magic(s: &str) -> Result<[u8; 4], const_hex::FromHexError> {
 #[derive(Clone, Debug, Parser)]
 #[command(author, version, about, long_about = None)]
 pub(super) struct Cli {
+    #[command(flatten)]
+    pub(super) run: RunArgs,
+    #[command(subcommand)]
+    pub(super) command: Option<AppSubcommand>,
+}
+
+#[derive(Clone, Debug, Parser)]
+pub(super) struct RunArgs {
     /// Additional peers to dial on startup, as `host:port`. May be given
     /// more than once, and is dialed in addition to the network's built-in
     /// seed peers.
     #[arg(long = "add-peer")]
-    add_peers: Vec<thunder::types::net::PeerAddress>,
+    add_peers: Vec<coinshift::types::net::PeerAddress>,
     /// Data directory for storing blockchain data.
     /// Wallet data is stored here by default.
     #[command(flatten)]
@@ -198,8 +221,8 @@ pub(super) struct Cli {
     #[arg(long)]
     headless: bool,
     /// Directory in which to store log files.
-    /// Defaults to `<DATADIR>/logs/v<VERSION>`, where `<DATADIR>` is thunder's data
-    /// directory, and `<VERSION>` is the thunder app version.
+    /// Defaults to `<DATADIR>/logs/v<VERSION>`, where `<DATADIR>` is coinshift's data
+    /// directory, and `<VERSION>` is the coinshift app version.
     /// By default, only logs at the WARN level and above are logged to file.
     /// If set to the empty string, logging to file will be disabled.
     #[arg(long)]
@@ -254,9 +277,15 @@ pub(super) struct Cli {
     /// Data directory for storing wallet data
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
+    /// Enable Bitcoin Signet in L1 config before start (predefined: localhost:38332)
+    #[arg(long)]
+    pub(super) l1_signet: bool,
+    /// Enable Bitcoin Cash Testnet4 in L1 config before start (predefined: 173.230.135.236:28332)
+    #[arg(long)]
+    pub(super) l1_bch_testnet4: bool,
 }
 
-impl Cli {
+impl RunArgs {
     pub fn get_config(self) -> anyhow::Result<Config> {
         let datadir = self.datadir.0;
         let log_dir = match self.log_dir {

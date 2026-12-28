@@ -1,8 +1,8 @@
 [package]
-name = "thunder_integration_tests"
+name = "coinshift_integration_tests"
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 version.workspace = true
 
@@ -22,8 +22,8 @@ libtest-mimic = { workspace = true }
 rcgen = { workspace = true }
 reserve-port = { workspace = true }
 thiserror = { workspace = true }
-thunder = { path = "../lib", features = ["clap"] }
-thunder_app_rpc_api = { path = "../rpc-api" }
+coinshift = { path = "../lib", features = ["clap"] }
+coinshift_app_rpc_api = { path = "../rpc-api" }
 tracing = { workspace = true }
 tracing-indicatif = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

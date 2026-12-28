@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -47,6 +48,24 @@ mod peer_response;
 #[cfg(test)]
 mod test;
 
+/// A peer sends a transaction this node refuses. The peer is at fault, so the
+/// net task must stay up. A database error belongs to this node, and it must
+/// stop the task.
+fn is_fatal_peer_tx_error(err: &Error) -> bool {
+    match err {
+        // The transaction spends an output no source holds, so no proof exists
+        // for it. A mempool transaction that drops out leaves its children in
+        // that state.
+        Error::State(_) => false,
+        Error::MemPool(err) => !matches!(
+            err,
+            mempool::Error::TooManyAncestors { .. }
+                | mempool::Error::UtxoDoubleSpent
+        ),
+        _ => true,
+    }
+}
+
 /// Reconnect delays for one peer address, so that a connection that keeps
 /// failing is retried less and less often instead of every 10s forever.
 #[derive(Debug, Default)]
@@ -89,6 +108,8 @@ impl ReconnectBackoff {
 struct NetTaskContext {
     env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
+    /// L1 RPC config JSON (e.g. l1_rpc_configs.json), to check swap L1 txs
+    l1_rpc_config_path: Option<PathBuf>,
     mempool: MemPool,
     net: Net,
     state: State,
@@ -187,6 +208,7 @@ impl NetTask {
                 &ctxt.mempool,
                 &ctxt.state,
                 best_side_tip,
+                ctxt.l1_rpc_config_path.as_deref(),
             )
             .into_nested()?
             {
@@ -295,6 +317,7 @@ impl NetTask {
                 &ctxt.mempool,
                 &ctxt.state,
                 new_tip,
+                ctxt.l1_rpc_config_path.as_deref(),
             )
         })()
         .into_nested()?;
@@ -395,24 +418,35 @@ impl NetTask {
         mut new_tx: AuthorizedTransaction,
     ) -> Result<(), Error> {
         let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
-        let () = ctxt
-            .state
-            .regenerate_proof(&rwtxn, &mut new_tx.transaction)?;
-        match ctxt.mempool.put(&mut rwtxn, &new_tx) {
+        let unconfirmed = ctxt
+            .mempool
+            .unconfirmed_outputs(&rwtxn, &new_tx.transaction)?;
+        let accepted = match ctxt.state.regenerate_proof(
+            &rwtxn,
+            &unconfirmed,
+            &mut new_tx.transaction,
+        ) {
+            Ok(()) => ctxt.mempool.put(&mut rwtxn, &new_tx).map_err(Error::from),
+            Err(err) => Err(Error::from(err)),
+        };
+        match accepted {
             Ok(()) => (),
-            // Peers relay to all their peers, so the same
-            // transaction routinely arrives more than once,
-            // and a conflicting one can arrive from another
-            // peer. Not relaying it stops it circulating.
-            Err(mempool::Error::UtxoDoubleSpent) => {
+            // Peers relay to all their peers, so the same transaction
+            // routinely arrives more than once, a conflicting one can arrive
+            // from another peer, and a child can arrive after its parent left
+            // the mempool. Not relaying it stops it circulating.
+            Err(err) if !is_fatal_peer_tx_error(&err) => {
+                // Drop the write, so the rows that `put` wrote before it
+                // refused never land.
+                drop(rwtxn);
                 tracing::debug!(
                     txid = %new_tx.transaction.txid(),
                     %addr,
-                    "ignoring transaction that conflicts with the mempool"
+                    "ignoring a peer transaction that this node refuses: {err}"
                 );
                 return Ok(());
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(err),
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
         // broadcast
@@ -615,6 +649,7 @@ impl NetTaskHandle {
         runtime: &tokio::runtime::Runtime,
         env: sneed::Env<heed::WithoutTls>,
         archive: Archive,
+        l1_rpc_config_path: Option<PathBuf>,
         mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
         mempool: MemPool,
         net: Net,
@@ -629,6 +664,7 @@ impl NetTaskHandle {
         let ctxt = NetTaskContext {
             env,
             archive,
+            l1_rpc_config_path,
             mempool,
             net,
             state,

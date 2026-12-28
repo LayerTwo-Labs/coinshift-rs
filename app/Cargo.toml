@@ -1,8 +1,8 @@
 [package]
-name = "thunder_app"
+name = "coinshift_app"
 authors.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 version.workspace = true
 
@@ -24,12 +24,14 @@ poll-promise = { workspace = true, features = ["tokio"] }
 rand = { workspace = true, features = ["thread_rng"] }
 rustreexo = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "json"] }
 shlex = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
-thunder = { path = "../lib", features = ["clap"] }
-thunder_app_cli = { path = "../cli" }
-thunder_app_rpc_api = { path = "../rpc-api" }
+coinshift = { path = "../lib", features = ["clap"] }
+coinshift_app_cli = { path = "../cli" }
+coinshift_app_rpc_api = { path = "../rpc-api" }
 tiny-bip39 = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
@@ -44,9 +46,9 @@ url = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
 
+# The coinshift GUI is on eframe 0.31
 [dependencies.eframe]
-workspace = true
-features = ["glow", "wayland", "web_screen_reader", "x11"]
+version = "0.31.0"
 
 [dependencies.tokio]
 workspace = true
@@ -56,5 +58,5 @@ features = ["macros", "rt-multi-thread", "signal"]
 workspace = true
 
 [[bin]]
-name = "thunder_app"
+name = "coinshift_app"
 path = "main.rs"

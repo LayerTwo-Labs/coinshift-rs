@@ -11,7 +11,9 @@ use bip300301_enforcer_integration_tests::{
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use coinshift::types::{Address, ParentChainType, SwapId, SwapState};
-use coinshift_app_rpc_api::RpcClient as _;
+use coinshift_app_rpc_api::{
+    coinshift::RpcClient as _, node::RpcClient as _, wallet::RpcClient as _,
+};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
@@ -215,8 +217,8 @@ pub async fn setup_swapper(
 
     let sidechain = PostSetup::setup(
         Init {
-            coinshift_app: bin_paths.coinshift_app.clone(),
             data_dir_suffix: Some(data_dir_suffix.to_owned()),
+            ..Init::new(bin_paths.coinshift()?.clone())
         },
         &enforcer_post_setup,
         res_tx,
@@ -507,7 +509,7 @@ async fn swap_creation_open_fill_task(
     // he has to hold Coinshift coins to be in this trade at all.
     let () = sidechain
         .rpc_client
-        .transfer(claimer_address, ACCEPT_FUNDING, ACCEPT_FEE)
+        .create_transfer(claimer_address, ACCEPT_FUNDING, ACCEPT_FEE)
         .await
         .map(|_| ())?;
     sidechain.bmm_single(&mut enforcer_post_setup).await?;

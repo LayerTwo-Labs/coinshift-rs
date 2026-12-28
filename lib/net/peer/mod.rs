@@ -13,7 +13,7 @@ use futures::channel::mpsc;
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use thunder_types::authorization::BatchVerificationContext;
+use coinshift_types::authorization::BatchVerificationContext;
 use tokio::{spawn, task::JoinHandle, time::Duration};
 
 use crate::{
@@ -594,9 +594,10 @@ mod tests {
     };
 
     use bitcoin::hashes::Hash as _;
-    use thunder_types::authorization::BatchVerificationContext;
+    use coinshift_types::authorization::BatchVerificationContext;
 
     use super::{Connection, ConnectionContext};
+    use crate::mempool::MemPool;
     use crate::{
         archive::Archive,
         net::{
@@ -682,9 +683,10 @@ mod tests {
             let temp_dir = temp_dir::TempDir::new()?;
             let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
             opts.map_size(256 * 1024 * 1024)
-                .max_dbs(Archive::NUM_DBS + State::NUM_DBS);
+                .max_dbs(Archive::NUM_DBS + MemPool::NUM_DBS + State::NUM_DBS);
             let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
             let archive = Archive::new(&env)?;
+            let mempool = MemPool::new(&env)?;
             let state = State::new(&env)?;
             let header = Header {
                 merkle_root: MerkleRoot::from([0; 32]),
@@ -733,6 +735,7 @@ mod tests {
                 resolved_address: ResolvedPeerAddress::Static(
                     peer_endpoint.local_addr()?,
                 ),
+                mempool,
                 state,
             };
             let (_connection_handle, _info_rx) = super::handle(

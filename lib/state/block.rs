@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
-    state::{Error, PrevalidatedBlock, State, error},
+    state::{Error, PrevalidatedBlock, State, error, swap, two_way_peg_data},
     types::{
         AccumulatorDiff, AmountOverflowError, Body, FilledTransaction,
         GetAddress as _, GetValue as _, Header, InPoint, MerkleRoot, OutPoint,
@@ -21,6 +21,7 @@ pub fn prevalidate(
     state: &State,
     rotxn: &RoTxn,
     header: &Header,
+    prev_main_height: u32,
     body: &Body,
 ) -> Result<PrevalidatedBlock, Error> {
     let tip_hash = state.try_get_tip(rotxn)?;
@@ -110,14 +111,25 @@ pub fn prevalidate(
             spent_utxos,
             transaction: transaction.clone(),
         };
+        let () = swap::validate_block_transaction(
+            state,
+            rotxn,
+            transaction,
+            &filled_tx,
+        )?;
         total_fees = total_fees
-            .checked_add(state.validate_filled_transaction(&filled_tx)?)
+            .checked_add(state.validate_filled_transaction(
+                rotxn,
+                prev_main_height,
+                &filled_tx,
+            )?)
             .ok_or(AmountOverflowError)?;
         filled_transactions.push(filled_tx);
     }
     let computed_merkle_root = Body::compute_merkle_root(
         &body.coinbase,
         filled_transactions.as_slice(),
+        &body.authorizations,
     )?;
     if computed_merkle_root != header.merkle_root {
         let err = Error::InvalidBody {
@@ -162,23 +174,38 @@ pub fn prevalidate(
     if coinbase_value > total_fees {
         return Err(Error::NotEnoughFees);
     }
+    let swap_claim_pending =
+        swap::swap_claim_pending_inputs(&filled_transactions);
     let spent_utxos = filled_transactions
         .iter()
         .flat_map(|t| t.spent_utxos.iter());
-    for (authorization, spent_utxo) in
-        body.authorizations.iter().zip(spent_utxos)
+    for (idx, (authorization, spent_utxo)) in
+        body.authorizations.iter().zip(spent_utxos).enumerate()
     {
+        if swap_claim_pending.contains(&idx) {
+            continue;
+        }
         if authorization.get_address() != spent_utxo.address {
             return Err(Error::WrongPubKeyForAddress);
         }
     }
-    if authorization::verify_authorizations(batch_verification_ctxt, body)
-        .is_err()
-    {
-        return Err(Error::Authorization);
-    }
+    let () =
+        authorization::verify_authorizations(batch_verification_ctxt, body)?;
+    // Withdrawal bundles are constructed after the block's
+    // transactions, and the header roots commit to the
+    // post-construction accumulator: simulate the construction here.
+    let construction_diff =
+        two_way_peg_data::simulate_withdrawal_bundle_construction(
+            state,
+            rotxn,
+            next_height,
+            &filled_transactions,
+            &body.coinbase,
+            coinbase_txid,
+        )?;
     // Check root consistency without committing to DB
     let () = accumulator.apply_diff(accumulator_diff.clone())?;
+    let () = accumulator.apply_diff(construction_diff)?;
     let roots: Vec<UtreexoNodeHash> = accumulator.get_roots();
     if roots != header.roots {
         return Err(Error::UtreexoRootsMismatch);
@@ -268,18 +295,17 @@ pub fn connect_prevalidated(
                 .put(rwtxn, &OutPointKey::from(&outpoint), output)
                 .map_err(DbError::from)?;
         }
+        let () = swap::connect_block_transaction(
+            state,
+            rwtxn,
+            filled,
+            txid,
+            pre.next_height,
+        )?;
     }
 
-    // Update tip/height
-    let block_hash = header.hash();
-    state
-        .tip
-        .put(rwtxn, &(), &block_hash)
-        .map_err(DbError::from)?;
-    state
-        .height
-        .put(rwtxn, &(), &pre.next_height)
-        .map_err(DbError::from)?;
+    // NOTE: the tip, height, and coinbase height are NOT updated here;
+    // that happens after the block's transactions, in `connect_header`.
 
     // Apply accumulator diff
     let mut accumulator = state
@@ -296,11 +322,30 @@ pub fn connect_prevalidated(
     Ok(pre.computed_merkle_root)
 }
 
+/// Connect a block header: update the tip, height, and coinbase
+/// height.
+/// MUST be applied AFTER the block's transactions, and BEFORE
+/// withdrawal bundle construction.
+pub fn connect_header(
+    state: &State,
+    rwtxn: &mut RwTxn,
+    header: &Header,
+) -> Result<(), Error> {
+    let block_hash = header.hash();
+    let height = state.try_get_height(rwtxn)?.map_or(0, |height| height + 1);
+    state.tip.put(rwtxn, &(), &block_hash)?;
+    let coinbase_txid = header.compute_coinbase_txid();
+    state.coinbase_height.put(rwtxn, &coinbase_txid, &height)?;
+    state.height.put(rwtxn, &(), &height)?;
+    Ok(())
+}
+
 pub fn validate(
     batch_verification_context: &BatchVerificationContext,
     state: &State,
     rotxn: &RoTxn,
     header: &Header,
+    prev_main_height: u32,
     body: &Body,
 ) -> Result<(bitcoin::Amount, MerkleRoot), Error> {
     let tip_hash = state.try_get_tip(rotxn)?;
@@ -365,6 +410,7 @@ pub fn validate(
     let merkle_root = Body::compute_merkle_root(
         &body.coinbase,
         filled_transactions.as_slice(),
+        &body.authorizations,
     )?;
     if merkle_root != header.merkle_root {
         let err = Error::InvalidBody {
@@ -398,6 +444,12 @@ pub fn validate(
         filled_transactions.iter().zip(&proof_targets)
     {
         let txid = filled_transaction.transaction.txid();
+        let () = swap::validate_block_transaction(
+            state,
+            rotxn,
+            &filled_transaction.transaction,
+            filled_transaction,
+        )?;
         for (outpoint, utxo_hash) in &filled_transaction.transaction.inputs {
             all_input_keys.push(OutPointKey::from(outpoint));
             accumulator_diff.remove(utxo_hash.into());
@@ -416,7 +468,11 @@ pub fn validate(
             accumulator_diff.insert((&pointed_output).into());
         }
         total_fees = total_fees
-            .checked_add(state.validate_filled_transaction(filled_transaction)?)
+            .checked_add(state.validate_filled_transaction(
+                rotxn,
+                prev_main_height,
+                filled_transaction,
+            )?)
             .ok_or(AmountOverflowError)?;
         // verify utreexo proof
         if !accumulator
@@ -436,21 +492,23 @@ pub fn validate(
     if coinbase_value > total_fees {
         return Err(Error::NotEnoughFees);
     }
+    let swap_claim_pending =
+        swap::swap_claim_pending_inputs(&filled_transactions);
     let spent_utxos = filled_transactions
         .iter()
         .flat_map(|t| t.spent_utxos.iter());
-    for (authorization, spent_utxo) in
-        body.authorizations.iter().zip(spent_utxos)
+    for (idx, (authorization, spent_utxo)) in
+        body.authorizations.iter().zip(spent_utxos).enumerate()
     {
+        if swap_claim_pending.contains(&idx) {
+            continue;
+        }
         if authorization.get_address() != spent_utxo.address {
             return Err(Error::WrongPubKeyForAddress);
         }
     }
-    if authorization::verify_authorizations(batch_verification_context, body)
-        .is_err()
-    {
-        return Err(Error::Authorization);
-    }
+    let () =
+        authorization::verify_authorizations(batch_verification_context, body)?;
     // Check root consistency without committing to DB
     let () = accumulator.apply_diff(accumulator_diff)?;
     let roots: Vec<UtreexoNodeHash> = accumulator.get_roots();
@@ -542,8 +600,11 @@ pub fn connect(
         };
         filled_txs.push(filled_tx);
     }
-    let merkle_root =
-        Body::compute_merkle_root(&body.coinbase, filled_txs.as_slice())?;
+    let merkle_root = Body::compute_merkle_root(
+        &body.coinbase,
+        filled_txs.as_slice(),
+        &body.authorizations,
+    )?;
     if merkle_root != header.merkle_root {
         let err = Error::InvalidBody {
             expected: header.merkle_root,
@@ -554,13 +615,14 @@ pub fn connect(
     let block_hash = header.hash();
     let height = state.try_get_height(rwtxn)?.map_or(0, |height| height + 1);
     state.tip.put(rwtxn, &(), &block_hash)?;
+    state.coinbase_height.put(rwtxn, &coinbase_txid, &height)?;
     state.height.put(rwtxn, &(), &height)?;
     let () = accumulator.apply_diff(accumulator_diff)?;
     state.utreexo_accumulator.put(rwtxn, &(), &accumulator)?;
     Ok(merkle_root)
 }
 
-pub fn disconnect_tip(
+pub fn disconnect_tip_body(
     state: &State,
     rwtxn: &mut RwTxn,
     header: &Header,
@@ -589,6 +651,7 @@ pub fn disconnect_tip(
     // revert txs, last-to-first
     body.transactions.iter().rev().try_for_each(|tx| {
         let txid = tx.txid();
+        let () = swap::disconnect_block_transaction(state, rwtxn, tx, txid)?;
         // delete UTXOs, last-to-first
         tx.outputs.iter().enumerate().rev().try_for_each(
             |(vout, output)| {
@@ -627,9 +690,9 @@ pub fn disconnect_tip(
                 }
             })
     })?;
-    // delete coinbase UTXOs, last-to-first
     {
         let coinbase_txid = header.compute_coinbase_txid();
+        // delete coinbase UTXOs, last-to-first
         body.coinbase
             .outputs
             .iter()
@@ -653,6 +716,28 @@ pub fn disconnect_tip(
                 }
             })?;
     }
+    // NOTE: the tip, height, and coinbase height are NOT rolled back
+    // here; that happens after 2WPD is disconnected, in
+    // `disconnect_tip_header`.
+    let () = accumulator.apply_diff(accumulator_diff)?;
+    state
+        .utreexo_accumulator
+        .put(rwtxn, &(), &accumulator)
+        .map_err(DbError::from)?;
+    Ok(())
+}
+
+/// Disconnect the tip block's header: roll back the coinbase height,
+/// tip, and height.
+/// MUST be applied AFTER disconnecting the block's transactions and
+/// 2WPD.
+pub fn disconnect_tip_header(
+    state: &State,
+    rwtxn: &mut RwTxn,
+    header: &Header,
+) -> Result<(), Error> {
+    let coinbase_txid = header.compute_coinbase_txid();
+    state.coinbase_height.delete(rwtxn, &coinbase_txid)?;
     let height = state
         .try_get_height(rwtxn)?
         .expect("Height should not be None");
@@ -673,11 +758,6 @@ pub fn disconnect_tip(
                 .map_err(DbError::from)?;
         }
     }
-    let () = accumulator.apply_diff(accumulator_diff)?;
-    state
-        .utreexo_accumulator
-        .put(rwtxn, &(), &accumulator)
-        .map_err(DbError::from)?;
     Ok(())
 }
 
@@ -685,7 +765,7 @@ pub fn disconnect_tip(
 mod test {
     use std::collections::HashMap;
 
-    use thunder_types::Coinbase;
+    use coinshift_types::Coinbase;
 
     use crate::{
         state::test::{fresh_state, value_output},
@@ -782,6 +862,7 @@ mod test {
             inputs: vec![(outpoint_a, hash_b)].into(),
             proof: proof_for_b,
             outputs: vec![output_c.clone()].into(),
+            data: crate::types::TxData::Regular,
         };
         // Sign with A's key (the spender of outpoint A authorizes the tx).
         let authorized = authorization::authorize(
@@ -793,22 +874,33 @@ mod test {
         // Assemble body.
         let body = Body::new(vec![authorized], Coinbase::default());
 
+        let main_height = 9999;
+
         // Compute the header the validator expects:
         //   merkle_root from the filled tx, roots = post-block accumulator
         //   (B's leaf removed, C's leaf inserted) -- exactly the diff validate
         //   builds from the SUPPLIED utxo_hash.
         let filled = {
             let rotxn = env.read_txn()?;
-            state.fill_transaction(
+            let filled = state.fill_transaction(
                 &rotxn,
                 &HashMap::new(),
                 &body.transactions[0],
-            )?
+            )?;
+            // tx validation REJECTS the outpoint/utxo_hash mismatch.
+            anyhow::ensure!(
+                state
+                    .validate_filled_transaction(&rotxn, main_height, &filled)
+                    .is_err()
+            );
+            filled
         };
 
-        // tx validation REJECTS the outpoint/utxo_hash mismatch.
-        anyhow::ensure!(state.validate_filled_transaction(&filled).is_err());
-        let merkle_root = Body::compute_merkle_root(&body.coinbase, &[filled])?;
+        let merkle_root = Body::compute_merkle_root(
+            &body.coinbase,
+            &[filled],
+            &body.authorizations,
+        )?;
         let mut post_accumulator = seeded_accumulator()?;
         {
             let mut diff = AccumulatorDiff::default();
@@ -825,7 +917,7 @@ mod test {
         let header = Header {
             merkle_root,
             prev_side_hash: None,
-            prev_main_hash: bitcoin::BlockHash::from_byte_array([0u8; 32]),
+            prev_main_hash: bitcoin::BlockHash::from_byte_array([0x55u8; 32]),
             roots: post_accumulator.get_roots(),
         };
 
@@ -838,6 +930,7 @@ mod test {
                         &rotxn,
                         &batch_verification_ctxt,
                         &header,
+                        main_height,
                         &body
                     )
                     .is_err(),
@@ -847,6 +940,8 @@ mod test {
         }
         Ok(())
     }
+
+    const CHAINED_MAIN_HEIGHT: u32 = 9999;
 
     /// Build a block that carries a parent and its child, and the state that
     /// validates it. `order` names the body order.
@@ -905,6 +1000,11 @@ mod test {
                 &OutPointKey::from(&deposit_outpoint),
                 &deposit_output,
             )?;
+            state.deposit_mainchain_height.put(
+                &mut rwtxn,
+                &bitcoin::Txid::from_byte_array([0xCC; 32]),
+                &0,
+            )?;
             state
                 .utreexo_accumulator
                 .put(&mut rwtxn, &(), &accumulator)?;
@@ -917,6 +1017,7 @@ mod test {
             inputs: vec![(deposit_outpoint, deposit_hash)].into(),
             proof: accumulator.prove(&[deposit_leaf])?,
             outputs: vec![parent_output.clone()].into(),
+            data: crate::types::TxData::Regular,
         };
         let parent_outpoint = OutPoint::Regular {
             txid: parent.txid(),
@@ -933,6 +1034,7 @@ mod test {
             // child proves nothing.
             proof: accumulator.prove(&[])?,
             outputs: vec![child_output.clone()].into(),
+            data: crate::types::TxData::Regular,
         };
 
         let authorized_parent =
@@ -1016,6 +1118,7 @@ mod test {
             merkle_root: Body::compute_merkle_root(
                 &body.coinbase,
                 filled.as_slice(),
+                &body.authorizations,
             )?,
             prev_side_hash: None,
             prev_main_hash: bitcoin::BlockHash::from_byte_array([0u8; 32]),
@@ -1029,10 +1132,10 @@ mod test {
         let (_temp_dir, env, state, header, body, ctxt) =
             chained_block("a_block_carries_a_parent_and_its_child", false)?;
         let rotxn = env.read_txn()?;
-        let (fees, _) = state.validate_block(&rotxn, &ctxt, &header, &body)?;
+        let (fees, _) = state.validate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)?;
         anyhow::ensure!(fees == bitcoin::Amount::from_sat(2_000));
         let () = state
-            .prevalidate_block(&rotxn, &ctxt, &header, &body)
+            .prevalidate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)
             .map(|_| ())?;
         Ok(())
     }
@@ -1043,12 +1146,12 @@ mod test {
             chained_block("a_child_before_its_parent_is_rejected", true)?;
         let rotxn = env.read_txn()?;
         anyhow::ensure!(
-            state.validate_block(&rotxn, &ctxt, &header, &body).is_err(),
+            state.validate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body).is_err(),
             "a body that puts a child before its parent must not validate",
         );
         anyhow::ensure!(
             state
-                .prevalidate_block(&rotxn, &ctxt, &header, &body)
+                .prevalidate_block(&rotxn, &ctxt, &header, CHAINED_MAIN_HEIGHT, &body)
                 .is_err(),
             "prevalidate must reject the same body",
         );

@@ -2,24 +2,27 @@ use std::{
     borrow::BorrowMut,
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use fallible_iterator::FallibleIterator as _;
-use futures::{StreamExt, TryFutureExt};
+use futures::StreamExt;
 use parking_lot::RwLock;
 use rustreexo::accumulator::proof::Proof;
-use thunder::{
+use coinshift::{
     miner::{self, Miner},
-    node::{self, Node},
+    node::{self, FatalErrorTx, Node},
+    state,
     types::{
-        self, Address, Coinbase, FilledTransaction, OutPoint, Output,
-        Transaction,
+        self, Address, AuthorizedTransaction, Coinbase, FilledTransaction,
+        NonZeroBitcoinBlockHash, OutPoint, Output, Transaction,
         proto::mainchain::{
             self,
             generated::{
-                block_producer_service_server, mining_service_server,
+                GetChainTipRequest, block_producer_service_server,
+                mining_service_server,
+                validator_service_client::ValidatorServiceClient,
                 validator_service_server, wallet_service_server,
             },
         },
@@ -36,11 +39,13 @@ use tonic_health::{
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    ComputeMerkleRoot(#[from] thunder::types::ComputeMerkleRootError),
+    ComputeMerkleRoot(#[from] coinshift::types::ComputeMerkleRootError),
     #[error("CUSF mainchain proto error")]
-    CusfMainchain(#[from] thunder::types::proto::Error),
+    CusfMainchain(#[from] coinshift::types::proto::Error),
     #[error("io error")]
     Io(#[from] std::io::Error),
+    #[error("Invalid mainchain gRPC TLS config")]
+    MainchainTls(#[source] tonic::transport::Error),
     #[error("miner error")]
     Miner(#[from] miner::Error),
     #[error("node error")]
@@ -48,9 +53,9 @@ pub enum Error {
     #[error("No CUSF mainchain wallet client")]
     NoCusfMainchainWalletClient,
     #[error("Failed to request mainchain ancestor info for {block_hash}")]
-    RequestMainchainAncestorInfos { block_hash: bitcoin::BlockHash },
+    RequestMainchainAncestorInfos { block_hash: NonZeroBitcoinBlockHash },
     #[error(transparent)]
-    Utreexo(#[from] thunder::types::UtreexoError),
+    Utreexo(#[from] coinshift::types::UtreexoError),
     #[error("Unable to verify existence of CUSF mainchain service(s) at {url}")]
     VerifyMainchainServices {
         url: Box<url::Url>,
@@ -58,6 +63,8 @@ pub enum Error {
     },
     #[error("wallet error")]
     Wallet(#[from] wallet::Error),
+    #[error("L1 config validation failed")]
+    L1ConfigValidation(#[from] coinshift::parent_chain_rpc::Error),
 }
 
 impl From<node::Error> for Error {
@@ -66,30 +73,80 @@ impl From<node::Error> for Error {
     }
 }
 
-fn update_wallet(node: &Node, wallet: &Wallet) -> Result<(), Error> {
+fn update_wallet(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+) -> Result<(), Error> {
     tracing::trace!("starting wallet update");
+    // Coins on a lookahead address move the lookahead, and the new addresses
+    // can hold coins too.
+    while scan_wallet_addresses(node, wallet)? {}
+    let addresses = wallet.get_addresses()?;
+    let confirmed: HashSet<OutPoint> =
+        wallet.get_utxos()?.into_keys().collect();
+    let (unconfirmed, mempool_spent) =
+        node.get_mempool_view(&addresses, &confirmed)?;
+    wallet.set_mempool_view(&unconfirmed, &mempool_spent)?;
+    tracing::debug!("finished wallet update");
+    Ok(())
+}
+
+/// Returns true if the wallet derived new addresses to scan.
+fn scan_wallet_addresses(
+    node: &Node<MainchainTransport>,
+    wallet: &Wallet,
+) -> Result<bool, Error> {
     let addresses = wallet.get_addresses()?;
     let utxos = node.get_utxos_by_addresses(&addresses)?;
+    let mut coinbase_heights = HashMap::new();
+    let mut deposit_main_heights = HashMap::new();
+    {
+        let rotxn = node.env().read_txn().map_err(node::Error::from)?;
+        for outpoint in utxos.keys() {
+            match outpoint {
+                OutPoint::Coinbase { txid, vout: _ } => {
+                    let height = node
+                        .state()
+                        .coinbase_height
+                        .get(&rotxn, txid)
+                        .map_err(|err| {
+                            node::Error::from(state::Error::from(err))
+                        })?;
+                    coinbase_heights.insert(*txid, height);
+                }
+                OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
+                    let height = node
+                        .state()
+                        .deposit_mainchain_height
+                        .get(&rotxn, txid)
+                        .map_err(|err| {
+                            node::Error::from(state::Error::from(err))
+                        })?;
+                    deposit_main_heights.insert(*txid, height);
+                }
+                OutPoint::Regular { .. }
+                | OutPoint::UnsuccessfulWithdrawal { .. } => (),
+            }
+        }
+    }
     let outpoints: Vec<_> = wallet.get_utxos()?.into_keys().collect();
     let spent: Vec<_> = node
         .get_spent_utxos(&outpoints)?
         .into_iter()
         .map(|(outpoint, spent_output)| (outpoint, spent_output.inpoint))
         .collect();
-    wallet.sync_confirmed(&utxos, &spent)?;
-    let confirmed: HashSet<OutPoint> =
-        wallet.get_utxos()?.into_keys().collect();
-    let (unconfirmed, mempool_spent) =
-        node.get_mempool_view(&addresses, &confirmed)?;
-    wallet.set_mempool_view(&unconfirmed, &mempool_spent)?;
-
-    tracing::debug!("finished wallet update");
-    Ok(())
+    let derived_new = wallet.sync_confirmed(
+        &coinbase_heights,
+        &deposit_main_heights,
+        &utxos,
+        &spent,
+    )?;
+    Ok(derived_new)
 }
 
 /// Update utxos & wallet
 fn update(
-    node: &Node,
+    node: &Node<MainchainTransport>,
     utxos: &mut HashMap<OutPoint, Output>,
     wallet: &Wallet,
     spend_zero_conf_change: bool,
@@ -136,28 +193,42 @@ pub struct BlockTemplate {
     pub fees: bitcoin::Amount,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
-    pub add_peers: HashSet<thunder::types::net::PeerAddress>,
+    pub add_peers: HashSet<coinshift::types::net::PeerAddress>,
     pub datadir: PathBuf,
     pub mainchain_grpc_url: url::Url,
+    /// Extra CA certificate (PEM) to trust for an `https` mainchain URL
+    pub mainchain_grpc_ca_cert: Option<PathBuf>,
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
-    pub network: thunder::types::Network,
-    pub network_magic_override: Option<thunder::net::peer_message::MagicBytes>,
+    pub network: coinshift::types::Network,
+    pub network_magic_override: Option<coinshift::net::peer_message::MagicBytes>,
     pub server_names: HashSet<String>,
     pub spend_zero_conf_change: bool,
     pub wallet_dir: PathBuf,
 }
 
+fn l1_rpc_config_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("coinshift")
+        .join("l1_rpc_configs.json")
+}
+
+/// Connection to the mainchain node
+pub type MainchainTransport =
+    crate::path_prefix::PathPrefix<tonic::transport::Channel>;
+
 #[derive(Clone)]
 pub struct App {
-    pub node: Arc<Node>,
+    pub node: Arc<Node<MainchainTransport>>,
     pub wallet: Wallet,
-    pub miner: Option<Arc<TokioRwLock<Miner>>>,
+    pub miner: Option<Arc<TokioRwLock<Miner<MainchainTransport>>>>,
     pub utxos: Arc<RwLock<HashMap<OutPoint, Output>>>,
     pub spend_zero_conf_change: bool,
     task: Arc<JoinHandle<()>>,
+    swap_task: Arc<JoinHandle<()>>,
     pub transaction: Arc<RwLock<Transaction>>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub local_pool: LocalPoolHandle,
@@ -165,7 +236,7 @@ pub struct App {
 
 impl App {
     async fn task(
-        node: Arc<Node>,
+        node: Arc<Node<MainchainTransport>>,
         utxos: Arc<RwLock<HashMap<OutPoint, Output>>>,
         wallet: Wallet,
         spend_zero_conf_change: bool,
@@ -187,22 +258,145 @@ impl App {
     }
 
     fn spawn_task(
-        node: Arc<Node>,
+        node: Arc<Node<MainchainTransport>>,
         utxos: Arc<RwLock<HashMap<OutPoint, Output>>>,
         wallet: Wallet,
         spend_zero_conf_change: bool,
+        fatal_error_tx: FatalErrorTx,
     ) -> JoinHandle<()> {
-        spawn(
-            Self::task(node, utxos, wallet, spend_zero_conf_change)
-                .unwrap_or_else(|err| {
-                    let err = anyhow::Error::from(err);
-                    tracing::error!("{err:#}")
-                }),
-        )
+        spawn(node::supervise(
+            "Wallet",
+            Self::task(node, utxos, wallet, spend_zero_conf_change),
+            fatal_error_tx,
+        ))
+    }
+
+    /// Update the L1 confirmations of swaps that wait for confirmations
+    fn update_swap_confirmations(
+        node: &Node<MainchainTransport>,
+        l1_rpc_config_path: &Path,
+    ) -> Result<(), Error> {
+        use coinshift::{
+            parent_chain_rpc::{self, ParentChainRpcClient},
+            types::{SwapState, SwapTxId},
+        };
+        let swaps = {
+            let rotxn = node.env().read_txn().map_err(node::Error::from)?;
+            node.state()
+                .load_all_swaps(&rotxn)
+                .map_err(node::Error::from)?
+        };
+        let mut updates = Vec::new();
+        for swap in swaps {
+            let SwapState::WaitingConfirmations(current_confirmations, _) =
+                swap.state
+            else {
+                continue;
+            };
+            let no_l1_txid = match &swap.l1_txid {
+                SwapTxId::Hash32(hash) => *hash == [0u8; 32],
+                SwapTxId::Hash(bytes) => bytes.iter().all(|byte| *byte == 0),
+            };
+            if no_l1_txid {
+                continue;
+            }
+            let Some(rpc_config) = parent_chain_rpc::load_rpc_config_from_path(
+                l1_rpc_config_path,
+                swap.parent_chain,
+            ) else {
+                continue;
+            };
+            let l1_txid_hex = swap.l1_txid.to_hex();
+            let new_confirmations = match ParentChainRpcClient::new(rpc_config)
+                .get_transaction_confirmations(&l1_txid_hex)
+            {
+                Ok(confirmations) => confirmations,
+                // The L1 node can be down; the next check tries again.
+                Err(err) => {
+                    tracing::debug!(
+                        swap_id = %swap.id,
+                        l1_txid = %l1_txid_hex,
+                        "Unable to get L1 confirmations: {err:#}"
+                    );
+                    continue;
+                }
+            };
+            if new_confirmations > current_confirmations {
+                updates.push((swap, new_confirmations));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut rwtxn = node
+            .env()
+            .write_txn()
+            .map_err(|err| node::Error::DbEnv(err.into()))?;
+        let state = node.state();
+        let (Some(block_hash), Some(block_height)) = (
+            state.try_get_tip(&rwtxn).map_err(node::Error::from)?,
+            state.try_get_height(&rwtxn).map_err(node::Error::from)?,
+        ) else {
+            return Ok(());
+        };
+        for (swap, new_confirmations) in &updates {
+            tracing::info!(
+                swap_id = %swap.id,
+                new_confirmations,
+                required = swap.required_confirmations,
+                "Updating swap confirmations"
+            );
+            state
+                .update_swap_l1_txid(
+                    &mut rwtxn,
+                    &swap.id,
+                    swap.l1_txid.clone(),
+                    *new_confirmations,
+                    None,
+                    None,
+                    block_hash,
+                    block_height,
+                )
+                .map_err(node::Error::from)?;
+        }
+        rwtxn.commit().map_err(|err| node::Error::DbWrite(err.into()))?;
+        Ok(())
+    }
+
+    async fn swap_confirmation_task(
+        node: Arc<Node<MainchainTransport>>,
+        l1_rpc_config_path: PathBuf,
+    ) -> Result<(), Error> {
+        const CHECK_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(10);
+        let l1_rpc_config_path = Arc::new(l1_rpc_config_path);
+        loop {
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            let node = node.clone();
+            let l1_rpc_config_path = l1_rpc_config_path.clone();
+            // The L1 RPC client blocks
+            let () = tokio::task::spawn_blocking(move || {
+                Self::update_swap_confirmations(&node, &l1_rpc_config_path)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        }
+    }
+
+    fn spawn_swap_confirmation_task(
+        node: Arc<Node<MainchainTransport>>,
+        l1_rpc_config_path: PathBuf,
+        fatal_error_tx: FatalErrorTx,
+    ) -> JoinHandle<()> {
+        spawn(node::supervise(
+            "Swap confirmations",
+            Self::swap_confirmation_task(node, l1_rpc_config_path),
+            fatal_error_tx,
+        ))
     }
 
     async fn check_status_serving(
-        client: &mut HealthClient<tonic::transport::Channel>,
+        client: &mut HealthClient<MainchainTransport>,
         service_name: &str,
     ) -> Result<bool, tonic::Status> {
         match client
@@ -234,9 +428,9 @@ impl App {
     /// Returns `Ok(_)` iff validator service is available, and error if validator
     /// service is unavailable.
     async fn check_proto_support(
-        transport: tonic::transport::channel::Channel,
+        transport: MainchainTransport,
     ) -> Result<ProtoSupport, tonic::Status> {
-        let mut client = HealthClient::new(transport);
+        let mut client = HealthClient::new(transport.clone());
 
         let block_producer_service_name =
             block_producer_service_server::SERVICE_NAME;
@@ -245,12 +439,34 @@ impl App {
         let wallet_service_name = wallet_service_server::SERVICE_NAME;
 
         // The validator service MUST exist. We therefore error out here directly.
-        if !Self::check_status_serving(&mut client, validator_service_name)
-            .await?
+        match Self::check_status_serving(&mut client, validator_service_name)
+            .await
         {
-            return Err(tonic::Status::aborted(format!(
-                "{validator_service_name} is not supported in mainchain client",
-            )));
+            Ok(true) => (),
+            Ok(false) => {
+                return Err(tonic::Status::aborted(format!(
+                    "{validator_service_name} is not supported in mainchain client",
+                )));
+            }
+            // Some proxies expose only the CUSF services. Call the validator
+            // directly instead; the optional services count as missing.
+            Err(health_err) => {
+                tracing::warn!(
+                    "Mainchain health service unavailable ({health_err}), calling {validator_service_name} directly"
+                );
+                let _tip = ValidatorServiceClient::new(transport)
+                    .get_chain_tip(GetChainTipRequest {})
+                    .await?;
+                tracing::info!(
+                    "Verified existence of {}",
+                    validator_service_name
+                );
+                return Ok(ProtoSupport {
+                    block_producer: false,
+                    miner: false,
+                    wallet: false,
+                });
+            }
         }
 
         tracing::info!("Verified existence of {}", validator_service_name);
@@ -285,13 +501,21 @@ impl App {
         Ok(res)
     }
 
-    pub fn new(config: Config) -> Result<Self, Error> {
+    pub fn new(
+        config: Config,
+        fatal_error_tx: FatalErrorTx,
+    ) -> Result<Self, Error> {
         let mut rng = rand::rng();
         // Node launches some tokio tasks for p2p networking, that is why we need a tokio runtime
         // here.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
+
+        let l1_rpc_config_path = l1_rpc_config_path();
+        let () = coinshift::parent_chain_rpc::validate_l1_config_file(
+            &l1_rpc_config_path,
+        )?;
 
         let wallet = Wallet::new(&config.wallet_dir.join("wallet.mdb"))?;
         if let Some(seed_phrase_path) = &config.mnemonic_seed_phrase_path {
@@ -304,12 +528,27 @@ impl App {
             config.mainchain_grpc_url
         );
         let rt_guard = runtime.enter();
-        let transport = tonic::transport::channel::Channel::from_shared(
+        let mut endpoint = tonic::transport::channel::Channel::from_shared(
             format!("{}", config.mainchain_grpc_url),
         )
         .unwrap()
-        .concurrency_limit(256)
-        .connect_lazy();
+        .concurrency_limit(256);
+        if config.mainchain_grpc_url.scheme() == "https" {
+            let mut tls =
+                tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+            if let Some(path) = &config.mainchain_grpc_ca_cert {
+                tls = tls.ca_certificate(
+                    tonic::transport::Certificate::from_pem(std::fs::read(
+                        path,
+                    )?),
+                );
+            }
+            endpoint = endpoint.tls_config(tls).map_err(Error::MainchainTls)?;
+        }
+        let transport = crate::path_prefix::PathPrefix::new(
+            endpoint.connect_lazy(),
+            config.mainchain_grpc_url.path(),
+        );
         let (
             cusf_mainchain,
             cusf_mainchain_miner,
@@ -363,18 +602,20 @@ impl App {
 
         tracing::debug!("Instantiating node struct");
         let node = Node::new(
-            thunder::node::Config {
+            coinshift::node::Config {
                 add_peers: config.add_peers,
                 bind_addr: config.net_addr,
                 datadir: config.datadir,
                 magic_bytes_override: config.network_magic_override,
                 network: config.network,
                 server_names: config.server_names,
+                l1_rpc_config_path: Some(l1_rpc_config_path.clone()),
             },
             cusf_mainchain,
             cusf_mainchain_block_producer,
             &mut rng,
             &runtime,
+            fatal_error_tx.clone(),
         )?;
         let node = Arc::new(node);
         let spend_zero_conf_change = config.spend_zero_conf_change;
@@ -389,6 +630,12 @@ impl App {
             utxos.clone(),
             wallet.clone(),
             spend_zero_conf_change,
+            fatal_error_tx.clone(),
+        );
+        let swap_task = Self::spawn_swap_confirmation_task(
+            node.clone(),
+            l1_rpc_config_path,
+            fatal_error_tx,
         );
         drop(rt_guard);
         Ok(Self {
@@ -398,10 +645,12 @@ impl App {
             utxos,
             spend_zero_conf_change,
             task: Arc::new(task),
+            swap_task: Arc::new(swap_task),
             transaction: Arc::new(RwLock::new(Transaction {
                 inputs: vec![].into(),
                 proof: Proof::default(),
                 outputs: vec![].into(),
+                data: types::TxData::Regular,
             })),
             runtime: Arc::new(runtime),
             local_pool,
@@ -418,10 +667,29 @@ impl App {
         )
     }
 
+    /// Returns true if an outpoint is locked to a swap, so that only a
+    /// SwapClaim transaction can spend it
+    pub fn is_output_locked_to_swap(&self, outpoint: &OutPoint) -> bool {
+        let rotxn = match self.node.env().read_txn() {
+            Ok(rotxn) => rotxn,
+            Err(err) => {
+                tracing::warn!(?outpoint, "Unable to check swap lock: {err:#}");
+                return false;
+            }
+        };
+        match self.node.state().is_output_locked_to_swap(&rotxn, outpoint) {
+            Ok(locked) => locked.is_some(),
+            Err(err) => {
+                tracing::warn!(?outpoint, "Unable to check swap lock: {err:#}");
+                false
+            }
+        }
+    }
+
     /// Regenerate proofs and submit transaction
     pub fn submit_transaction<Tx>(&self, tx: Tx) -> Result<(), Error>
     where
-        Tx: BorrowMut<thunder::types::AuthorizedTransaction>,
+        Tx: BorrowMut<coinshift::types::AuthorizedTransaction>,
     {
         self.node.submit_transaction(tx)?;
         let () = self.update()?;
@@ -484,7 +752,7 @@ impl App {
                 let rotxn =
                     self.node.env().read_txn().map_err(node::Error::from)?;
                 archive
-                    .try_get_main_header_info(&rotxn, &prev_main_hash)
+                    .try_get_main_header_info(&rotxn, prev_main_hash.as_ref())
                     .map_err(node::Error::from)?
                     .is_some()
             };
@@ -505,7 +773,7 @@ impl App {
             let last_common_main_ancestor = archive
                 .last_common_main_ancestor(
                     &rotxn,
-                    prev_main_hash,
+                    prev_main_hash.get(),
                     tip_header.prev_main_hash,
                 )
                 .map_err(node::Error::from)?;
@@ -540,8 +808,10 @@ impl App {
             let coinbase = {
                 let outputs = match tx_fees {
                     bitcoin::Amount::ZERO => Vec::new(),
+                    // A template is built on every poll and mostly thrown
+                    // away, so it must not derive an address each time.
                     _ => vec![types::Output {
-                        address: self.wallet.get_new_address()?,
+                        address: self.wallet.get_or_generate_last_address()?,
                         content: types::OutputContent::Value(tx_fees),
                     }],
                 };
@@ -550,49 +820,44 @@ impl App {
                     outputs: outputs.into(),
                 }
             };
-            let merkle_root =
-                types::Body::compute_merkle_root(&coinbase, &txs)?;
-            let roots = {
-                let mut accumulator = if let Some(tip_hash) = tip_hash {
-                    let rotxn = self
-                        .node
-                        .env()
-                        .read_txn()
-                        .map_err(node::Error::from)?;
-                    self.node
-                        .archive()
-                        .get_accumulator(&rotxn, tip_hash)
-                        .map_err(node::Error::from)?
-                } else {
-                    types::Accumulator::default()
-                };
-                let coinbase_txid = Coinbase::compute_txid(
-                    &merkle_root,
-                    &prev_main_hash,
-                    prev_side_hash.as_ref(),
-                );
-                let () = types::Body::modify_memforest(
-                    coinbase_txid,
-                    coinbase.outputs.as_slice(),
-                    &txs,
-                    &mut accumulator.0,
-                )?;
-                accumulator
-                    .0
-                    .get_roots()
-                    .iter()
-                    .map(|root| root.get_data())
-                    .collect()
+            let mut authorizations = {
+                let capacity =
+                    txs.iter().map(|tx| tx.authorizations.len()).sum();
+                Vec::with_capacity(capacity)
             };
-            let body = types::Body::new(
-                txs.into_iter().map(|tx| tx.into()).collect(),
+            let mut filled_txs = Vec::with_capacity(txs.len());
+            for tx in txs {
+                let AuthorizedTransaction {
+                    transaction,
+                    authorizations: tx_authorizations,
+                } = tx;
+                authorizations.extend(tx_authorizations);
+                filled_txs.push(transaction);
+            }
+            let merkle_root = types::Body::compute_merkle_root(
+                &coinbase,
+                &filled_txs,
+                &authorizations,
+            )?;
+            let roots = self.compute_roots(
+                prev_main_hash.get(),
+                prev_side_hash,
+                &coinbase,
+                &mut filled_txs,
+                merkle_root,
+            )?;
+            let transactions =
+                filled_txs.into_iter().map(|tx| tx.transaction).collect();
+            let body = types::Body {
                 coinbase,
-            );
+                transactions,
+                authorizations,
+            };
             let header = types::Header {
                 merkle_root,
                 roots,
                 prev_side_hash,
-                prev_main_hash,
+                prev_main_hash: prev_main_hash.get(),
             };
             let bribe = fee.unwrap_or_else(|| {
                 if tx_fees > bitcoin::Amount::ZERO {
@@ -604,48 +869,22 @@ impl App {
             (bribe, header, body, tx_fees)
         } else {
             let coinbase = Default::default();
-            let txs: [FilledTransaction; 0] = [];
+            let mut txs: Vec<FilledTransaction> = Vec::new();
             let merkle_root =
-                types::Body::compute_merkle_root(&coinbase, &txs)?;
-            let roots = {
-                let mut accumulator =
-                    if let Some(prev_side_hash) = prev_side_hash {
-                        let rotxn = self
-                            .node
-                            .env()
-                            .read_txn()
-                            .map_err(node::Error::from)?;
-                        self.node
-                            .archive()
-                            .get_accumulator(&rotxn, prev_side_hash)
-                            .map_err(node::Error::from)?
-                    } else {
-                        types::Accumulator::default()
-                    };
-                let coinbase_txid = Coinbase::compute_txid(
-                    &merkle_root,
-                    &prev_main_hash,
-                    prev_side_hash.as_ref(),
-                );
-                let () = types::Body::modify_memforest(
-                    coinbase_txid,
-                    coinbase.outputs.as_slice(),
-                    &txs,
-                    &mut accumulator.0,
-                )?;
-                accumulator
-                    .0
-                    .get_roots()
-                    .iter()
-                    .map(|root| root.get_data())
-                    .collect()
-            };
+                types::Body::compute_merkle_root(&coinbase, &txs, &[])?;
+            let roots = self.compute_roots(
+                prev_main_hash.get(),
+                prev_side_hash,
+                &coinbase,
+                &mut txs,
+                merkle_root,
+            )?;
             let body = types::Body::new(Vec::new(), coinbase);
             let header = types::Header {
                 merkle_root,
                 roots,
                 prev_side_hash,
-                prev_main_hash,
+                prev_main_hash: prev_main_hash.get(),
             };
             let bribe = Self::EMPTY_BLOCK_BMM_BRIBE;
             (bribe, header, body, bitcoin::Amount::ZERO)
@@ -656,6 +895,128 @@ impl App {
             body,
             fees,
         })
+    }
+
+    /// Compute the header roots for a block template: the accumulator
+    /// after 2WPD events, the block's transactions, and withdrawal
+    /// bundle construction.
+    fn compute_roots(
+        &self,
+        prev_main_hash: bitcoin::BlockHash,
+        prev_side_hash: Option<types::BlockHash>,
+        coinbase: &Coinbase,
+        filled_txs: &mut [FilledTransaction],
+        merkle_root: types::MerkleRoot,
+    ) -> Result<Vec<types::UtreexoNodeHash>, Error> {
+        let coinbase_txid = Coinbase::compute_txid(
+            &merkle_root,
+            &prev_main_hash,
+            prev_side_hash.as_ref(),
+        );
+        let two_way_peg_data =
+            self.node.get_pending_two_way_peg_data(prev_main_hash)?;
+        let (next_height, drop_due, tip_accumulator) = {
+            let rotxn =
+                self.node.env().read_txn().map_err(node::Error::from)?;
+            let next_height = if let Some(prev_side_hash) = prev_side_hash {
+                self.node
+                    .archive()
+                    .get_height(&rotxn, prev_side_hash)
+                    .map_err(node::Error::from)?
+                    + 1
+            } else {
+                0
+            };
+            let drop_due = self
+                .node
+                .state()
+                .stale_pending_bundle_drop_due(&rotxn, next_height)
+                .map_err(node::Error::from)?;
+            let tip_accumulator = if let Some(prev_side_hash) = prev_side_hash {
+                self.node
+                    .archive()
+                    .get_accumulator(&rotxn, prev_side_hash)
+                    .map_err(node::Error::from)?
+            } else {
+                types::Accumulator::default()
+            };
+            (next_height, drop_due, tip_accumulator)
+        };
+        if two_way_peg_data.block_info.is_empty() && !drop_due {
+            // Fast path: no 2WPD events and no stale-bundle drop, so
+            // the post-events accumulator is the tip accumulator, and
+            // tx proofs remain valid.
+            let mut accumulator = tip_accumulator;
+            let () = types::Body::modify_memforest(
+                coinbase_txid,
+                coinbase.outputs.as_slice(),
+                filled_txs,
+                &mut accumulator.0,
+            )?;
+            let rotxn =
+                self.node.env().read_txn().map_err(node::Error::from)?;
+            let construction_diff = self
+                .node
+                .state()
+                .simulate_withdrawal_bundle_construction(
+                    &rotxn,
+                    next_height,
+                    filled_txs,
+                    coinbase,
+                    coinbase_txid,
+                )
+                .map_err(node::Error::from)?;
+            let () = accumulator.apply_diff(construction_diff)?;
+            return Ok(accumulator.get_roots());
+        }
+        // Slow path: dry-run the full application in a scratch write
+        // txn that is then aborted.
+        let mut rwtxn = self
+            .node
+            .env()
+            .write_txn()
+            .map_err(|err| node::Error::DbEnv(err.into()))?;
+        self.node
+            .state()
+            .connect_two_way_peg_data(&mut rwtxn, &two_way_peg_data)
+            .map_err(node::Error::from)?;
+        let mut accumulator = self
+            .node
+            .state()
+            .get_accumulator(&rwtxn)
+            .map_err(node::Error::from)?;
+        // tx proofs were made against the pre-events accumulator;
+        // regenerate them
+        let block_outputs: HashMap<OutPoint, Output> = filled_txs
+            .iter()
+            .flat_map(|tx| tx.transaction.outputs_by_outpoint())
+            .collect();
+        for tx in filled_txs.iter_mut() {
+            self.node
+                .state()
+                .regenerate_proof(&rwtxn, &block_outputs, &mut tx.transaction)
+                .map_err(node::Error::from)?;
+        }
+        let () = types::Body::modify_memforest(
+            coinbase_txid,
+            coinbase.outputs.as_slice(),
+            filled_txs,
+            &mut accumulator.0,
+        )?;
+        let construction_diff = self
+            .node
+            .state()
+            .simulate_withdrawal_bundle_construction(
+                &rwtxn,
+                next_height,
+                filled_txs,
+                coinbase,
+                coinbase_txid,
+            )
+            .map_err(node::Error::from)?;
+        let () = accumulator.apply_diff(construction_diff)?;
+        rwtxn.abort();
+        Ok(accumulator.get_roots())
     }
 
     /// Assemble a block to blind merge mine. The caller requests BMM for
@@ -705,7 +1066,7 @@ impl App {
         tracing::debug!(%bmm_txid, "mine: confirming BMM...");
         if let Some((main_hash, header, body)) =
             miner_write.confirm_bmm().await.inspect_err(|err| {
-                tracing::error!("{:#}", thunder::util::ErrorChain::new(err))
+                tracing::error!("{:#}", coinshift::util::ErrorChain::new(err))
             })?
         {
             tracing::debug!(
@@ -716,7 +1077,7 @@ impl App {
                 .submit_block(main_hash, &header, &body)
                 .await
                 .inspect_err(|err| {
-                    tracing::error!("{:#}", thunder::util::ErrorChain::new(err))
+                    tracing::error!("{:#}", coinshift::util::ErrorChain::new(err))
                 })? {
                 true => {
                     tracing::debug!(
@@ -771,7 +1132,16 @@ impl App {
 }
 
 impl Drop for App {
+    // If only one reference exists (ie. within self), abort the wallet update
+    // task. A dropped clone must not stop the task the other clones use.
     fn drop(&mut self) {
-        self.task.abort()
+        // use `Arc::get_mut` since `Arc::into_inner` requires ownership of the
+        // Arc, and cloning would increase the reference count
+        if let Some(task) = Arc::get_mut(&mut self.task) {
+            task.abort()
+        }
+        if let Some(swap_task) = Arc::get_mut(&mut self.swap_task) {
+            swap_task.abort()
+        }
     }
 }
