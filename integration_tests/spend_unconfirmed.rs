@@ -18,6 +18,7 @@ use bip300301_enforcer_integration_tests::{
 use std::future::Future;
 
 use bitcoin::Amount;
+use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
@@ -74,6 +75,9 @@ async fn spend_unconfirmed_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to the sidechain");
 
     let confirmed = sidechain.rpc_client.balance().await?;
@@ -201,6 +205,9 @@ async fn spend_unconfirmed_off_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
 
     let confirmed = sidechain.rpc_client.balance().await?;
     anyhow::ensure!(confirmed.total == DEPOSIT_AMOUNT);

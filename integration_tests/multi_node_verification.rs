@@ -11,6 +11,7 @@ use bip300301_enforcer_integration_tests::{
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
 use coinshift::types::ParentChainType;
+use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift_app_rpc_api::{
     coinshift::RpcClient as _,
     node::{PrivateRpcClient as _, RpcClient as _},
@@ -314,6 +315,10 @@ async fn multi_node_verification_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = nodes
+        .bob
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to Alice successfully");
 
     // Sync nodes

@@ -10,6 +10,7 @@ use bip300301_enforcer_integration_tests::{
     },
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
+use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
 use coinshift::types::{Address, ParentChainType, SwapId, SwapState};
 use coinshift_app_rpc_api::{
     coinshift::RpcClient as _, node::RpcClient as _, wallet::RpcClient as _,
@@ -265,6 +266,9 @@ async fn swap_creation_fixed_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to sidechain successfully");
 
     // Get a new address for L2 recipient (pre-specified swap)
@@ -357,6 +361,9 @@ async fn swap_creation_open_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to sidechain successfully");
 
     let l1_recipient_address = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
@@ -448,6 +455,9 @@ async fn swap_creation_open_fill_task(
         DEPOSIT_FEE,
     )
     .await?;
+    let () = sidechain
+        .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
+        .await?;
     tracing::info!("Deposited to sidechain successfully");
 
     let l1_recipient_address = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
