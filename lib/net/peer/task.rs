@@ -949,7 +949,7 @@ impl ConnectionTask {
     ) -> Result<(), Error> {
         match msg {
             InternalMessage::ForwardRequest(request) => {
-                let _: bool = request_queue.send_request(request)?;
+                let _: bool = request_queue.send_request(*request)?;
             }
             InternalMessage::Headers(peer_state_id)
             | InternalMessage::BodiesAvailable(peer_state_id) => {
