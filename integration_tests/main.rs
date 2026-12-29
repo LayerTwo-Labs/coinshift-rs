@@ -16,6 +16,7 @@ mod l1_verification_rpc_only;
 mod list_mempool;
 mod mainchain_tls;
 mod multi_node_verification;
+mod node_events;
 mod setup;
 mod spend_unconfirmed;
 mod swap_creation;

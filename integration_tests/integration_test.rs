@@ -26,6 +26,7 @@ use crate::{
     list_mempool::list_mempool_trial,
     mainchain_tls::mainchain_tls_trial,
     multi_node_verification::multi_node_verification_trial,
+    node_events::node_events_trial,
     setup::{Init, PostSetup},
     spend_unconfirmed::{spend_unconfirmed_off_trial, spend_unconfirmed_trial},
     swap_creation::{
@@ -268,6 +269,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         list_mempool_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        node_events_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
