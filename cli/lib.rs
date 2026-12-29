@@ -1,7 +1,11 @@
 use std::{
-    collections::HashMap, marker::PhantomData, path::PathBuf, time::Duration,
+    collections::HashMap,
+    marker::PhantomData,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
+use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
@@ -25,6 +29,39 @@ fn l1_config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("coinshift")
         .join("l1_rpc_configs.json")
+}
+
+/// Files that hold the wallet secrets. A secret in an argument would show in
+/// the process list and in the shell history.
+#[derive(clap::Args, Clone, Debug)]
+pub struct SeedArgs {
+    /// File that holds the mnemonic seed phrase
+    #[arg(long)]
+    mnemonic_file: PathBuf,
+    /// File that holds the BIP39 passphrase on one line. Omit it if the
+    /// wallet has no passphrase.
+    #[arg(long)]
+    passphrase_file: Option<PathBuf>,
+}
+
+impl SeedArgs {
+    /// Returns the mnemonic and the passphrase
+    fn read(&self) -> anyhow::Result<(String, Option<String>)> {
+        let read = |path: &Path| {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read `{}`", path.display()))
+        };
+        let mnemonic = read(&self.mnemonic_file)?.trim().to_owned();
+        let passphrase = match &self.passphrase_file {
+            Some(path) => {
+                // A passphrase can start or end with a space
+                let passphrase = read(path)?;
+                Some(passphrase.trim_end_matches(['\r', '\n']).to_owned())
+            }
+            None => None,
+        };
+        Ok((mnemonic, passphrase))
+    }
 }
 
 fn read_l1_configs() -> anyhow::Result<HashMap<ParentChainType, RpcConfig>> {
@@ -202,7 +239,10 @@ pub enum Command {
     /// Remove a tx from the mempool
     RemoveFromMempool { txid: Txid },
     /// Set the wallet seed from a mnemonic seed phrase
-    SetSeedFromMnemonic { mnemonic: String },
+    SetSeedFromMnemonic {
+        #[command(flatten)]
+        seed: SeedArgs,
+    },
     /// Get total sidechain wealth
     SidechainWealth,
     /// Sign a transaction, and optionally broadcast it.
@@ -297,7 +337,10 @@ pub enum Command {
     /// Rebuild all swaps from the blockchain
     ReconstructSwaps,
     /// Set the wallet seed from a mnemonic, then show addresses and balance
-    RecoverFromMnemonic { mnemonic: String },
+    RecoverFromMnemonic {
+        #[command(flatten)]
+        seed: SeedArgs,
+    },
     /// Set the L1 RPC config for a parent chain
     SetL1Config {
         #[arg(long, value_parser = parse_parent_chain)]
@@ -535,8 +578,11 @@ where
             let () = rpc_client.remove_from_mempool(txid).await?;
             String::default()
         }
-        Command::SetSeedFromMnemonic { mnemonic } => {
-            let () = rpc_client.set_seed_from_mnemonic(mnemonic, None).await?;
+        Command::SetSeedFromMnemonic { seed } => {
+            let (mnemonic, passphrase) = seed.read()?;
+            let () = rpc_client
+                .set_seed_from_mnemonic(mnemonic, passphrase)
+                .await?;
             String::default()
         }
         Command::SidechainWealth => {
@@ -643,8 +689,11 @@ where
             let count = rpc_client.reconstruct_swaps().await?;
             format!("Reconstructed {count} swaps from blockchain")
         }
-        Command::RecoverFromMnemonic { mnemonic } => {
-            let () = rpc_client.set_seed_from_mnemonic(mnemonic, None).await?;
+        Command::RecoverFromMnemonic { seed } => {
+            let (mnemonic, passphrase) = seed.read()?;
+            let () = rpc_client
+                .set_seed_from_mnemonic(mnemonic, passphrase)
+                .await?;
             let addresses = rpc_client.get_wallet_addresses().await?;
             let balance = rpc_client.balance().await?;
             format!(
@@ -782,5 +831,33 @@ mod tests {
             "500",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn seed_comes_from_files() -> anyhow::Result<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let mnemonic_file = dir.child("mnemonic");
+        let passphrase_file = dir.child("passphrase");
+        std::fs::write(&mnemonic_file, "abandon ability able\n")?;
+        std::fs::write(&passphrase_file, " two words \r\n")?;
+        let cli = Cli::try_parse_from([
+            "coinshift_app_cli".as_ref(),
+            "set-seed-from-mnemonic".as_ref(),
+            "--mnemonic-file".as_ref(),
+            mnemonic_file.as_os_str(),
+            "--passphrase-file".as_ref(),
+            passphrase_file.as_os_str(),
+        ])?;
+        let Command::SetSeedFromMnemonic { seed } = cli.command else {
+            anyhow::bail!("expected set-seed-from-mnemonic");
+        };
+        assert_eq!(
+            seed.read()?,
+            (
+                "abandon ability able".to_owned(),
+                Some(" two words ".to_owned())
+            )
+        );
+        Ok(())
     }
 }

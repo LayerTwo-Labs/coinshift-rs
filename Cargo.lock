@@ -1226,6 +1226,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "temp-dir",
  "tokio",
  "tracing",
  "tracing-subscriber",
