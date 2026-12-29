@@ -55,9 +55,6 @@ pub enum Error {
         expected: ParentChainType,
         chain: String,
     },
-    /// L1 config (url/user/password) is not one of the supported predefined configs
-    #[error("L1 config is not supported: only predefined networks are allowed")]
-    UnsupportedL1Config,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,9 +473,8 @@ struct LocalRpcConfigFile {
     password: String,
 }
 
-/// Predefined L1 configs that Coinshift supports. Users may only use these;
-/// adding new nodes requires a new Coinshift release.
-pub fn supported_l1_configs() -> Vec<(ParentChainType, RpcConfig)> {
+/// Default L1 config of each parent chain: a node on this machine
+pub fn default_l1_configs() -> Vec<(ParentChainType, RpcConfig)> {
     [
         ParentChainType::BTC,
         ParentChainType::Regtest,
@@ -518,29 +514,12 @@ pub fn detect_chain_type(
     Ok((detected, chain))
 }
 
-/// Check that the given (parent_chain, config) is one of the supported predefined configs
-/// (exact match on url, user, password).
-pub fn is_supported_l1_config(
-    parent_chain: ParentChainType,
-    config: &RpcConfig,
-) -> bool {
-    supported_l1_configs().into_iter().any(|(c, rpc)| {
-        c == parent_chain
-            && rpc.url == config.url
-            && rpc.user == config.user
-            && rpc.password == config.password
-    })
-}
-
-/// Write or merge L1 config file with predefined configs for the given chains.
-/// Creates the parent directory if needed. Merges with existing file: keeps
-/// existing supported configs for chains not in `chains_to_enable`, and
-/// adds/overwrites with predefined config for each chain in `chains_to_enable`.
+/// Add the default config for each chain in `chains_to_enable` that has no
+/// entry in the L1 config file. Creates the parent directory if needed.
 pub fn write_l1_config_file(
     path: &Path,
     chains_to_enable: &[ParentChainType],
 ) -> std::io::Result<()> {
-    let supported = supported_l1_configs();
     let mut configs: std::collections::HashMap<
         ParentChainType,
         LocalRpcConfigFile,
@@ -548,26 +527,13 @@ pub fn write_l1_config_file(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    // Keep only existing entries that are supported (drop unsupported/custom)
-    configs.retain(|chain, local| {
-        let rpc = RpcConfig {
-            url: local.url.clone(),
-            user: local.user.clone(),
-            password: local.password.clone(),
-        };
-        is_supported_l1_config(*chain, &rpc)
-    });
-    // Add or overwrite with predefined config for each requested chain
-    for chain in chains_to_enable {
-        if let Some((_, rpc)) = supported.iter().find(|(c, _)| c == chain) {
-            configs.insert(
-                *chain,
-                LocalRpcConfigFile {
-                    url: rpc.url.clone(),
-                    user: rpc.user.clone(),
-                    password: rpc.password.clone(),
-                },
-            );
+    for (chain, rpc) in default_l1_configs() {
+        if chains_to_enable.contains(&chain) {
+            configs.entry(chain).or_insert(LocalRpcConfigFile {
+                url: rpc.url,
+                user: rpc.user,
+                password: rpc.password,
+            });
         }
     }
     if let Some(parent) = path.parent() {
@@ -579,9 +545,8 @@ pub fn write_l1_config_file(
     Ok(())
 }
 
-/// Validate the entry for `parent_chain` in the L1 config file: it must be the
-/// predefined config, and the node must report the expected chain. Call before
-/// app start.
+/// Validate the entry for `parent_chain` in the L1 config file: the node must
+/// report the expected chain. Call before app start.
 pub fn validate_l1_config_file(
     path: &Path,
     parent_chain: ParentChainType,
@@ -603,9 +568,6 @@ pub fn validate_l1_config_file(
             user: local.user,
             password: local.password,
         };
-        if !is_supported_l1_config(parent_chain, &rpc) {
-            return Err(Error::UnsupportedL1Config);
-        }
         let (detected, chain_name) = detect_chain_type(&rpc)?;
         if detected != parent_chain {
             return Err(Error::ChainMismatch {
@@ -735,14 +697,14 @@ mod tests {
     }
 
     #[test]
-    fn each_network_has_a_supported_l1_config() {
+    fn each_network_has_a_default_l1_config() {
         for (network, url) in [
             (Network::Betanet, "http://localhost:8332"),
             (Network::Regtest, "http://localhost:18443"),
             (Network::Signet, "http://localhost:38332"),
         ] {
             let parent_chain = ParentChainType::for_network(network);
-            let (_, rpc_config) = supported_l1_configs()
+            let (_, rpc_config) = default_l1_configs()
                 .into_iter()
                 .find(|(chain, _)| *chain == parent_chain)
                 .unwrap();
@@ -751,39 +713,110 @@ mod tests {
     }
 
     #[test]
-    fn is_supported_l1_config_exact_match_only() {
-        let (_, signet_rpc) = supported_l1_configs()
-            .into_iter()
-            .find(|(c, _)| *c == ParentChainType::Signet)
-            .unwrap();
-        assert!(is_supported_l1_config(ParentChainType::Signet, &signet_rpc));
-        let wrong_url = RpcConfig {
-            url: "http://other:38332".to_string(),
-            user: signet_rpc.user.clone(),
-            password: signet_rpc.password.clone(),
-        };
-        assert!(!is_supported_l1_config(ParentChainType::Signet, &wrong_url));
-    }
-
-    #[test]
     fn validate_l1_config_file_empty_or_missing_ok() {
         let path = Path::new("/nonexistent/l1_rpc_configs.json");
         assert!(validate_l1_config_file(path, ParentChainType::Signet).is_ok());
     }
 
-    #[test]
-    fn validate_l1_config_file_unsupported_config_fails() {
-        let dir = std::env::temp_dir();
-        let path = dir.join("coinshift_l1_validate_unsupported.json");
-        let configs = serde_json::json!({
-            "Signet": { "url": "http://custom:38332", "user": "u", "password": "p" }
+    /// Serves `getblockchaininfo` for one request, and returns the URL and the
+    /// `Authorization` header of that request.
+    fn serve_chain_info(
+        chain: &'static str,
+    ) -> anyhow::Result<(String, std::thread::JoinHandle<Option<String>>)> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader =
+                std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0;
+            let mut authorization = None;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let Some((name, value)) = line.trim_end().split_once(": ")
+                else {
+                    if line.trim_end().is_empty() {
+                        break;
+                    }
+                    continue;
+                };
+                match name.to_ascii_lowercase().as_str() {
+                    "authorization" => authorization = Some(value.to_owned()),
+                    "content-length" => content_length = value.parse().unwrap(),
+                    _ => (),
+                }
+            }
+            reader.read_exact(&mut vec![0; content_length]).unwrap();
+            let body = json!({ "result": { "chain": chain } }).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            authorization
         });
-        std::fs::write(&path, configs.to_string()).unwrap();
-        let result = validate_l1_config_file(&path, ParentChainType::Signet);
-        let other_chain =
-            validate_l1_config_file(&path, ParentChainType::Regtest);
-        drop(std::fs::remove_file(&path)); // best-effort cleanup
-        assert!(matches!(result, Err(Error::UnsupportedL1Config)));
-        assert!(other_chain.is_ok());
+        Ok((url, server))
+    }
+
+    fn write_signet_config(path: &Path, url: &str) -> std::io::Result<()> {
+        let configs = json!({
+            "Signet": { "url": url, "user": "alice", "password": "secret" }
+        });
+        std::fs::write(path, configs.to_string())
+    }
+
+    #[test]
+    fn validate_l1_config_file_accepts_a_custom_node() -> anyhow::Result<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let path = dir.child("l1_rpc_configs.json");
+        let (url, server) = serve_chain_info("signet")?;
+        write_signet_config(&path, &url)?;
+        validate_l1_config_file(&path, ParentChainType::Signet)?;
+        // base64 of `alice:secret`
+        assert_eq!(
+            server.join().unwrap().as_deref(),
+            Some("Basic YWxpY2U6c2VjcmV0")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn validate_l1_config_file_refuses_another_chain() -> anyhow::Result<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let path = dir.child("l1_rpc_configs.json");
+        let (url, server) = serve_chain_info("main")?;
+        write_signet_config(&path, &url)?;
+        assert!(matches!(
+            validate_l1_config_file(&path, ParentChainType::Signet),
+            Err(Error::ChainMismatch { .. })
+        ));
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn write_l1_config_file_keeps_a_custom_node() -> anyhow::Result<()> {
+        let dir = temp_dir::TempDir::new()?;
+        let path = dir.child("l1_rpc_configs.json");
+        write_signet_config(&path, "http://node.example:38332")?;
+        write_l1_config_file(
+            &path,
+            &[ParentChainType::Regtest, ParentChainType::Signet],
+        )?;
+        let url = |chain| {
+            load_rpc_config_from_path(&path, chain).map(|config| config.url)
+        };
+        assert_eq!(
+            url(ParentChainType::Signet).as_deref(),
+            Some("http://node.example:38332")
+        );
+        assert_eq!(
+            url(ParentChainType::Regtest).as_deref(),
+            Some("http://localhost:18443")
+        );
+        Ok(())
     }
 }
