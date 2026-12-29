@@ -15,10 +15,15 @@ use coinshift_app_rpc_api::{
     self as rpc_api, logger::RedactingLoggerLayer, typewit::const_marker::Bool,
 };
 use jsonrpsee::{
-    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
+    PendingSubscriptionSink, SubscriptionMessage,
+    core::{
+        RpcResult, SubscriptionResult, async_trait,
+        middleware::RpcServiceBuilder,
+    },
     server::{Server, middleware::http::HostFilterLayer},
     types::ErrorObject,
 };
+use tokio::sync::broadcast::error::RecvError;
 use tower_http::{
     cors::CorsLayer,
     request_id::{
@@ -408,6 +413,42 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .submit_transaction(&mut transaction)
             .map_err(custom_err)?;
         Ok(transaction.transaction.txid())
+    }
+}
+
+#[async_trait]
+impl<const ENABLE_PRIVATE_API: bool> rpc_api::events::RpcServer
+    for RpcServerImpl<ENABLE_PRIVATE_API>
+{
+    async fn subscribe_events(
+        &self,
+        pending: PendingSubscriptionSink,
+    ) -> SubscriptionResult {
+        let mut events_rx = self.app.node.subscribe_events();
+        let sink = pending.accept().await?;
+        loop {
+            let event = tokio::select! {
+                () = sink.closed() => return Ok(()),
+                event = events_rx.recv() => event,
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(RecvError::Lagged(_)) => {
+                    return Err("subscriber lagged behind the events".into());
+                }
+                Err(RecvError::Closed) => {
+                    return Err("event channel closed".into());
+                }
+            };
+            let msg = SubscriptionMessage::new(
+                sink.method_name(),
+                sink.subscription_id(),
+                &event,
+            )?;
+            if sink.send(msg).await.is_err() {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -1019,6 +1060,9 @@ pub async fn run_server(
                 rpc_server_impl.clone(),
             ),
         )?;
+        rpc_module.merge(rpc_api::events::RpcServer::into_rpc(
+            rpc_server_impl.clone(),
+        ))?;
         rpc_module
             .merge(rpc_api::node::RpcServer::into_rpc(rpc_server_impl))?;
         rpc_module
@@ -1093,6 +1137,9 @@ pub async fn run_server(
                 rpc_server_impl.clone(),
             ),
         )?;
+        rpc_module.merge(rpc_api::events::RpcServer::into_rpc(
+            rpc_server_impl.clone(),
+        ))?;
         rpc_module.merge(rpc_api::node::RpcServer::into_rpc(
             rpc_server_impl.clone(),
         ))?;

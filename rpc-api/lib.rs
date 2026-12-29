@@ -422,6 +422,23 @@ pub mod node {
     }
 }
 
+pub mod events {
+    use coinshift_types::NodeEvent;
+    use jsonrpsee::{core::SubscriptionResult, proc_macros::rpc};
+
+    #[rpc(client, server)]
+    pub trait Rpc {
+        /// Subscribe to tip and mempool changes. The node closes the
+        /// subscription with an error if the subscriber falls behind.
+        #[subscription(
+            name = "subscribe_events",
+            unsubscribe = "unsubscribe_events",
+            item = NodeEvent
+        )]
+        async fn subscribe_events(&self) -> SubscriptionResult;
+    }
+}
+
 pub mod wallet {
     use coinshift_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Coinbase,
