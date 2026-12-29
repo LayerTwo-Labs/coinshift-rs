@@ -35,6 +35,7 @@ pub use hashes::{
     BlockHash, CoinbaseTxid, Hash, M6id, MerkleRoot, NonZeroBitcoinBlockHash,
     Txid, UtreexoNodeHash, hash, hash_with_scratch_buffer,
 };
+pub mod l1_proof;
 pub mod net;
 pub mod schema;
 pub mod state;

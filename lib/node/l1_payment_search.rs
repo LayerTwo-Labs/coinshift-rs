@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use crate::{
         state::l1_proof::{
-            commitment_script_for,
+            payment_commitment_script,
             test_support::{block_with, header_info, payment},
         },
         types::{
@@ -518,7 +518,7 @@ mod tests {
         Ok(payment(
             &l1_recipient()?,
             L1_AMOUNT,
-            Some(commitment_script_for(&swap_id, &CLAIMER)),
+            Some(payment_commitment_script(&swap_id, &CLAIMER)),
         ))
     }
 
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn ignores_a_payment_that_cannot_claim_the_swap() -> anyhow::Result<()> {
         let recipient = l1_recipient()?;
-        let commitment = Some(commitment_script_for(&SWAP_ID, &CLAIMER));
+        let commitment = Some(payment_commitment_script(&SWAP_ID, &CLAIMER));
         let underpaid = L1_AMOUNT - bitcoin::Amount::from_sat(1);
         for (l2_recipient, tx) in [
             (None, payment(&recipient, L1_AMOUNT, None)),

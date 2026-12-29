@@ -2520,7 +2520,7 @@ mod tests {
         crate::state::l1_proof::test_support::payment(
             &l1_recipient(),
             swap.l1_amount,
-            Some(l1_proof::commitment_script_for(&swap.id, claimer)),
+            Some(l1_proof::payment_commitment_script(&swap.id, claimer)),
         )
     }
 
