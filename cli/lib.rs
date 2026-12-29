@@ -536,7 +536,7 @@ where
             String::default()
         }
         Command::SetSeedFromMnemonic { mnemonic } => {
-            let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;
+            let () = rpc_client.set_seed_from_mnemonic(mnemonic, None).await?;
             String::default()
         }
         Command::SidechainWealth => {
@@ -644,7 +644,7 @@ where
             format!("Reconstructed {count} swaps from blockchain")
         }
         Command::RecoverFromMnemonic { mnemonic } => {
-            let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;
+            let () = rpc_client.set_seed_from_mnemonic(mnemonic, None).await?;
             let addresses = rpc_client.get_wallet_addresses().await?;
             let balance = rpc_client.balance().await?;
             format!(

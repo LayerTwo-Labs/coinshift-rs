@@ -334,13 +334,18 @@ impl Wallet {
         }
     }
 
-    /// Set the seed from a mnemonic seed phrase,
-    /// if the seed does not already exist
-    pub fn set_seed_from_mnemonic(&self, mnemonic: &str) -> Result<(), Error> {
+    /// Set the seed from a mnemonic seed phrase and a BIP39 passphrase,
+    /// if the seed does not already exist. An empty passphrase is the same as
+    /// no passphrase.
+    pub fn set_seed_from_mnemonic(
+        &self,
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<(), Error> {
         let mnemonic =
             bip39::Mnemonic::from_phrase(mnemonic, bip39::Language::English)
                 .map_err(Error::ParseMnemonic)?;
-        let seed = bip39::Seed::new(&mnemonic, "");
+        let seed = bip39::Seed::new(&mnemonic, passphrase);
         let seed_bytes: [u8; 64] = seed.as_bytes().try_into().unwrap();
         self.set_seed(&seed_bytes)
     }
@@ -1699,6 +1704,26 @@ mod tests {
 
         // Clean up
         let _unused = std::fs::remove_dir_all(&test_dir);
+        Ok(())
+    }
+
+    /// Reference vector of BIP39 for the passphrase `TREZOR`
+    #[test]
+    fn mnemonic_passphrase_changes_the_seed() -> anyhow::Result<()> {
+        const MNEMONIC: &str = "abandon abandon abandon abandon abandon \
+            abandon abandon abandon abandon abandon abandon about";
+        let seed: [u8; 64] = const_hex::decode_to_array(
+            "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e5349553\
+             1f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04",
+        )?;
+        let dir = temp_dir::TempDir::new()?;
+        let wallet = Wallet::new(dir.path())?;
+        wallet.set_seed_from_mnemonic(MNEMONIC, "TREZOR")?;
+        wallet.set_seed(&seed)?;
+        assert!(matches!(
+            wallet.set_seed_from_mnemonic(MNEMONIC, ""),
+            Err(Error::SeedAlreadyExists)
+        ));
         Ok(())
     }
 
