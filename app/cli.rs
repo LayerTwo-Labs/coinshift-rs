@@ -192,13 +192,16 @@ pub(super) enum AppSubcommand {
 /// Chains to enable in the L1 config
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub(super) struct L1ChainArgs {
-    /// Enable Bitcoin in L1 config (predefined: localhost:8332)
+    /// Add Bitcoin to the L1 config if it has no entry (default node:
+    /// localhost:8332)
     #[arg(long)]
     l1_btc: bool,
-    /// Enable Bitcoin Regtest in L1 config (predefined: localhost:18443)
+    /// Add Bitcoin Regtest to the L1 config if it has no entry (default node:
+    /// localhost:18443)
     #[arg(long)]
     l1_regtest: bool,
-    /// Enable Bitcoin Signet in L1 config (predefined: localhost:38332)
+    /// Add Bitcoin Signet to the L1 config if it has no entry (default node:
+    /// localhost:38332)
     #[arg(long)]
     l1_signet: bool,
 }

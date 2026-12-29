@@ -83,7 +83,7 @@ impl L1Config {
 
     /// Fill URL/user/password from the predefined config for the selected chain.
     fn load_predefined_for_selected(&mut self) {
-        let predefined = parent_chain_rpc::supported_l1_configs();
+        let predefined = parent_chain_rpc::default_l1_configs();
         if let Some((_, rpc)) = predefined
             .into_iter()
             .find(|(c, _)| *c == self.selected_parent_chain)

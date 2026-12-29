@@ -572,7 +572,7 @@ impl SwapList {
             });
         }
 
-        coinshift::parent_chain_rpc::supported_l1_configs()
+        coinshift::parent_chain_rpc::default_l1_configs()
             .into_iter()
             .find(|(c, _)| *c == parent_chain)
             .map(|(_, rpc)| RpcConfig {
