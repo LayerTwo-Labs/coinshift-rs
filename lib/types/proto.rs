@@ -68,6 +68,8 @@ pub enum Error {
         message_name: String,
         value: String,
     },
+    #[error("Invalid deposit address: `{address_hex}`")]
+    InvalidDepositAddress { address_hex: String },
     #[error("Missing field in message `{message_name}`: `{field_name}`")]
     MissingField {
         field_name: String,
@@ -453,47 +455,27 @@ pub mod mainchain {
                 address,
                 value_sats,
             } = output;
-            let address = 'address: {
-                // It is wrong to assume that the address is valid UTF8.
-                // In the case that it is not valid UTF8, the deposit should be
-                // ignored.
-                let address_bytes: Vec<u8> =
-                    address
-                        .ok_or_else(|| {
-                            super::Error::missing_field::<
-                                generated::deposit::Output,
-                            >("address")
-                        })?
-                        .decode_bytes::<generated::deposit::Output>(
-                            "address",
-                        )?;
-                let address_utf8: &str =
-                    match std::str::from_utf8(&address_bytes) {
-                        Ok(address_str) => address_str,
-                        Err(_) => {
-                            tracing::warn!(
-                                address_bytes =
-                                    const_hex::encode(address_bytes),
-                                "Ignoring invalid deposit address"
-                            );
-                            break 'address Address::ALL_ZEROS;
-                        }
-                    };
-                // A deposit carries the prefixed form. A bare address also
-                // parses.
-                match Address::from_deposit_address(address_utf8)
-                    .or_else(|_| Address::from_str(address_utf8))
-                {
-                    Ok(address) => address,
-                    Err(_) => {
-                        tracing::warn!(
-                            address_utf8,
-                            "Ignoring invalid deposit address"
-                        );
-                        Address::ALL_ZEROS
-                    }
-                }
+            // The depositor selects the address bytes, so they can be invalid
+            let address_bytes: Vec<u8> = address
+                .ok_or_else(|| {
+                    super::Error::missing_field::<generated::deposit::Output>(
+                        "address",
+                    )
+                })?
+                .decode_bytes::<generated::deposit::Output>("address")?;
+            let invalid_address = || super::Error::InvalidDepositAddress {
+                address_hex: const_hex::encode(&address_bytes),
             };
+            let address = std::str::from_utf8(&address_bytes)
+                .ok()
+                .and_then(|address_utf8| {
+                    // A deposit carries the prefixed form. A bare address also
+                    // parses.
+                    Address::from_deposit_address(address_utf8)
+                        .or_else(|_| Address::from_str(address_utf8))
+                        .ok()
+                })
+                .ok_or_else(invalid_address)?;
             let value = value_sats
                 .ok_or_else(|| {
                     super::Error::missing_field::<generated::deposit::Output>(
@@ -723,9 +705,17 @@ pub mod mainchain {
                         .map(crate::types::BlockHash)
                 })
                 .transpose()?;
+            // Every node must skip a deposit with an invalid address, because
+            // no key can spend it.
             let events = events
                 .into_iter()
-                .map(BlockEvent::try_from)
+                .filter_map(|event| match BlockEvent::try_from(event) {
+                    Ok(event) => Some(Ok(event)),
+                    Err(super::Error::InvalidDepositAddress {
+                        address_hex: _,
+                    }) => None,
+                    Err(err) => Some(Err(err)),
+                })
                 .collect::<Result<_, Self::Error>>()?;
             Ok(Self {
                 bmm_commitment,
@@ -1401,5 +1391,95 @@ pub mod mainchain {
             })?;
             Ok(address)
         }
+    }
+}
+
+#[cfg(test)]
+mod deposit_address_tests {
+    use super::{
+        Error,
+        common::Hex,
+        mainchain::{BlockEvent, BlockInfo, generated},
+    };
+    use crate::types::Address;
+
+    fn output(address_hex: &str) -> generated::deposit::Output {
+        generated::deposit::Output {
+            address: Some(Hex {
+                hex: Some(address_hex.to_owned()),
+            }),
+            value_sats: Some(10_000),
+        }
+    }
+
+    fn deposit(address_hex: &str) -> generated::Deposit {
+        generated::Deposit {
+            sequence_number: Some(0),
+            outpoint: Some(generated::OutPoint {
+                txid: Some(super::common::ReverseHex {
+                    hex: Some("11".repeat(32)),
+                }),
+                vout: Some(0),
+            }),
+            output: Some(output(address_hex)),
+        }
+    }
+
+    fn block_info(deposits: Vec<generated::Deposit>) -> generated::BlockInfo {
+        generated::BlockInfo {
+            bmm_commitment: None,
+            events: deposits
+                .into_iter()
+                .map(|deposit| generated::block_info::Event {
+                    event: Some(generated::block_info::event::Event::Deposit(
+                        deposit,
+                    )),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn valid_address_is_credited() -> anyhow::Result<()> {
+        let address = Address([7; 20]);
+        for address_str in [address.to_string(), address.format_for_deposit()] {
+            let output: crate::types::Output =
+                output(&const_hex::encode(address_str)).try_into()?;
+            assert_eq!(output.address, address);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_address_is_an_error() {
+        for address_hex in ["ff", &const_hex::encode("not-an-address")] {
+            let result: Result<crate::types::Output, _> =
+                output(address_hex).try_into();
+            assert!(
+                matches!(result, Err(Error::InvalidDepositAddress { .. })),
+                "{address_hex}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_info_skips_a_deposit_with_an_invalid_address() -> anyhow::Result<()>
+    {
+        let address = Address([7; 20]);
+        let block_info: BlockInfo = block_info(vec![
+            deposit("ff"),
+            deposit(&const_hex::encode(address.to_string())),
+        ])
+        .try_into()?;
+        let addresses: Vec<Option<Address>> = block_info
+            .events
+            .iter()
+            .map(|event| match event {
+                BlockEvent::Deposit(deposit) => Some(deposit.output.address),
+                BlockEvent::WithdrawalBundle(_) => None,
+            })
+            .collect();
+        assert_eq!(addresses, vec![Some(address)]);
+        Ok(())
     }
 }
