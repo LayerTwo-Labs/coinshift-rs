@@ -275,11 +275,14 @@ pub enum Command {
         #[arg(long)]
         fee_sats: Option<u64>,
     },
-    /// Cancel a Pending swap, and unlock its outputs
+    /// Cancel an open swap that nobody reserved, on chain. The escrow, less
+    /// the fee, goes back to this wallet.
     CancelSwap {
         /// Swap ID (64 hex chars)
         #[arg(value_parser = parse_swap_id)]
         swap_id: SwapId,
+        #[arg(long)]
+        fee_sats: Option<u64>,
     },
     /// Claim a swap after its L1 transaction has the required confirmations.
     /// The escrow goes to the L2 address that the L1 transaction commits to.
@@ -624,9 +627,9 @@ where
                 .await?;
             format!("Swap reserved: txid={txid}")
         }
-        Command::CancelSwap { swap_id } => {
-            let () = rpc_client.cancel_swap(swap_id).await?;
-            "Swap cancelled".to_owned()
+        Command::CancelSwap { swap_id, fee_sats } => {
+            let txid = rpc_client.cancel_swap(swap_id, fee_sats).await?;
+            format!("Swap cancelled: txid={txid}")
         }
         Command::ClaimSwap {
             swap_id,

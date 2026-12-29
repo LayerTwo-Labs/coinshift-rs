@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use bitcoin::amount::CheckedSum as _;
 use byteorder::{BigEndian, ByteOrder};
 use fallible_iterator::FallibleIterator as _;
 use futures::{Stream, StreamExt};
@@ -705,6 +706,44 @@ impl Wallet {
         };
 
         Ok(tx)
+    }
+
+    /// Create a `SwapCancel` transaction that spends `locked_outputs`, each
+    /// output locked to the swap, and pays them back to a new address, less
+    /// `fee`.
+    pub fn create_swap_cancel_tx(
+        &self,
+        accumulator: &Accumulator,
+        swap_id: SwapId,
+        locked_outputs: Vec<(OutPoint, Output)>,
+        fee: bitcoin::Amount,
+    ) -> Result<Transaction, Error> {
+        let total_value = locked_outputs
+            .iter()
+            .map(|(_, output)| output.get_value())
+            .checked_sum()
+            .ok_or(AmountOverflowError)?;
+        let value = total_value.checked_sub(fee).ok_or(AmountUnderflowError)?;
+        let inputs: Vec<_> = locked_outputs
+            .into_iter()
+            .map(|(outpoint, output)| {
+                let utxo_hash = hash(&PointedOutput { outpoint, output });
+                (outpoint, utxo_hash)
+            })
+            .collect();
+        let input_utxo_hashes: Vec<UtreexoNodeHash> =
+            inputs.iter().map(|(_, hash)| hash.into()).collect();
+        let proof = accumulator.prove(&input_utxo_hashes)?;
+        Ok(Transaction {
+            inputs: inputs.into(),
+            proof,
+            outputs: vec![Output {
+                address: self.get_new_address()?,
+                content: OutputContent::Value(value),
+            }]
+            .into(),
+            data: TxData::SwapCancel { swap_id: swap_id.0 },
+        })
     }
 
     /// Create a `SwapAccept` transaction reserving an open swap for a claimer.

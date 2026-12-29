@@ -618,9 +618,14 @@ pub mod coinshift {
             fee_sats: Option<u64>,
         ) -> RpcResult<Txid>;
 
-        /// Cancel a Pending swap, and unlock its outputs
+        /// Cancel an open swap that nobody reserved, on chain. The escrow,
+        /// less the fee, goes back to this wallet.
         #[method(name = "cancel_swap")]
-        async fn cancel_swap(&self, swap_id: SwapId) -> RpcResult<()>;
+        async fn cancel_swap(
+            &self,
+            swap_id: SwapId,
+            fee_sats: Option<u64>,
+        ) -> RpcResult<Txid>;
 
         /// Claim a swap after its L1 transaction has the required
         /// confirmations. The escrow goes to the L2 address that the L1
