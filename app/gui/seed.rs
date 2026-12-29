@@ -42,7 +42,7 @@ impl SetSeed {
             .clicked()
         {
             app.wallet
-                .set_seed_from_mnemonic(self.seed.as_str())
+                .set_seed_from_mnemonic(&self.seed, &self.passphrase)
                 .expect("failed to set HD wallet seed");
         }
     }

@@ -551,12 +551,14 @@ pub mod wallet {
         #[method(name = "mine")]
         async fn mine(&self, fee: Option<u64>) -> RpcResult<()>;
 
-        /// Set the wallet seed from a mnemonic seed phrase
+        /// Set the wallet seed from a mnemonic seed phrase and an optional
+        /// BIP39 passphrase
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "set_seed_from_mnemonic")]
         async fn set_seed_from_mnemonic(
             &self,
             mnemonic: String,
+            passphrase: Option<String>,
         ) -> RpcResult<()>;
 
         /// Sign a transaction, and optionally broadcast it.
