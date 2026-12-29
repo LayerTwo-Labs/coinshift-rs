@@ -6,7 +6,7 @@ use coinshift::{
     types::{
         Address, Block, BlockIndex, BlockIndexTx, M6id, MainchainSyncProgress,
         MempoolTx, ParentChainType, PointedOutput, SpentOutput, Swap, SwapId,
-        SwapTxId, Txid, WithdrawalBundle,
+        SwapReservation, SwapTxId, Txid, WithdrawalBundle,
         net::{Peer, PeerAddress},
         wallet::{Balance, TransferDests},
     },
@@ -299,6 +299,18 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .map(|(outpoint, output)| PointedOutput { outpoint, output })
             .collect();
         Ok(res)
+    }
+
+    async fn get_swap_reservation(
+        &self,
+        swap_id: SwapId,
+    ) -> RpcResult<Option<SwapReservation>> {
+        let rotxn = self.app.node.env().read_txn().map_err(custom_err)?;
+        self.app
+            .node
+            .state()
+            .get_swap_reservation(&rotxn, &swap_id)
+            .map_err(custom_err)
     }
 
     async fn get_transaction(
