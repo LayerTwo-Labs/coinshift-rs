@@ -41,6 +41,7 @@ pub fn prevalidate(
     if body_size > State::body_size_limit(next_height) {
         return Err(Error::BodyTooLarge);
     }
+    let () = swap::validate_body_swap_conflicts(&body.transactions)?;
 
     let mut accumulator = state
         .utreexo_accumulator
@@ -370,6 +371,7 @@ pub fn validate(
     if body_size > State::body_size_limit(height) {
         return Err(Error::BodyTooLarge);
     }
+    let () = swap::validate_body_swap_conflicts(&body.transactions)?;
     let mut accumulator = state
         .utreexo_accumulator
         .try_get(rotxn, &())
@@ -778,8 +780,14 @@ mod test {
     use coinshift_types::Coinbase;
 
     use crate::{
-        state::test::{fresh_state, value_output},
-        types::FilledTransaction,
+        state::{
+            Error,
+            test::{fresh_state, value_output},
+        },
+        types::{
+            Body, FilledTransaction, Header, MerkleRoot, OutPoint,
+            authorization::BatchVerificationContext,
+        },
     };
 
     #[test]
@@ -1192,5 +1200,105 @@ mod test {
             "prevalidate must reject the same body",
         );
         Ok(())
+    }
+
+    fn accept_and_cancel_body(cancel_first: bool) -> anyhow::Result<Body> {
+        use crate::types::{
+            Transaction, TxData,
+            authorization::{SigningKey, authorize, get_address},
+        };
+
+        let mut rng = rand::rng();
+        let owner = SigningKey::new(&mut rng);
+        let owner_addr = get_address((&owner).into());
+        let swap_id = [3u8; 32];
+        let tx = |vout, data| Transaction {
+            inputs: vec![(
+                OutPoint::Regular {
+                    txid: crate::types::Txid([9u8; 32]),
+                    vout,
+                },
+                [0u8; 32],
+            )]
+            .into(),
+            proof: Default::default(),
+            outputs: vec![value_output(owner_addr, 1_000)].into(),
+            data,
+        };
+        let accept = authorize(
+            &mut rng,
+            &[(owner_addr, &owner)],
+            tx(
+                0,
+                TxData::SwapAccept {
+                    swap_id,
+                    l2_claimer_address: owner_addr,
+                },
+            ),
+        )?;
+        let cancel = authorize(
+            &mut rng,
+            &[(owner_addr, &owner)],
+            tx(1, TxData::SwapCancel { swap_id }),
+        )?;
+        let transactions = if cancel_first {
+            vec![cancel, accept]
+        } else {
+            vec![accept, cancel]
+        };
+        Ok(Body::new(transactions, Coinbase::default()))
+    }
+
+    fn ensure_body_rejected_as_swap_conflict(
+        test_name: &str,
+        cancel_first: bool,
+    ) -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash as _;
+
+        let (_temp_dir, env, state) = fresh_state(test_name)?;
+        let body = accept_and_cancel_body(cancel_first)?;
+        let header = Header {
+            merkle_root: MerkleRoot::from([0u8; 32]),
+            prev_side_hash: None,
+            prev_main_hash: bitcoin::BlockHash::from_byte_array([0u8; 32]),
+            roots: Vec::new(),
+        };
+        let ctxt = BatchVerificationContext::new(&mut rand::rng());
+        let rotxn = env.read_txn()?;
+        let validated = state.validate_block(&rotxn, &ctxt, &header, 1, &body);
+        anyhow::ensure!(
+            matches!(
+                validated,
+                Err(Error::SwapAcceptedOrCancelledTwice { .. })
+            ),
+            "validate_block must reject the body, got {validated:?}"
+        );
+        let prevalidated = state
+            .prevalidate_block(&rotxn, &ctxt, &header, 1, &body)
+            .map(|_| ());
+        anyhow::ensure!(
+            matches!(
+                prevalidated,
+                Err(Error::SwapAcceptedOrCancelledTwice { .. })
+            ),
+            "prevalidate_block must reject the body, got {prevalidated:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_rejects_cancel_after_accept_of_one_swap() -> anyhow::Result<()> {
+        ensure_body_rejected_as_swap_conflict(
+            "a_body_rejects_cancel_after_accept_of_one_swap",
+            false,
+        )
+    }
+
+    #[test]
+    fn a_body_rejects_accept_after_cancel_of_one_swap() -> anyhow::Result<()> {
+        ensure_body_rejected_as_swap_conflict(
+            "a_body_rejects_accept_after_cancel_of_one_swap",
+            true,
+        )
     }
 }

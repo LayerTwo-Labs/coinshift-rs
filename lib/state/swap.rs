@@ -6,7 +6,7 @@ use fallible_iterator::FallibleIterator as _;
 use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
-    state::{Error, State, SwapDiagnostic, l1_proof},
+    state::{Error, State, SwapDiagnostic, error::InvalidSwapCancel, l1_proof},
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
         Output, OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
@@ -329,6 +329,109 @@ pub fn validate_swap_accept(
     Ok(())
 }
 
+/// Validate a `SwapCancel`: the creator of an open swap takes the escrow
+/// back before anybody reserves or claims the swap.
+///
+/// The rules use only chain data, as for [`validate_swap_accept`]:
+///
+/// - the swap is open, not claimed, not cancelled and not expired;
+/// - no reservation of the swap is live;
+/// - the transaction spends each output locked to the swap, and nothing
+///   locked to another swap;
+/// - each of those outputs pays the creator of the swap. The authorization of
+///   each input must match its address, so the creator signs the cancel.
+pub fn validate_swap_cancel(
+    state: &State,
+    rotxn: &RoTxn,
+    transaction: &Transaction,
+    filled_transaction: &FilledTransaction,
+) -> Result<(), Error> {
+    let TxData::SwapCancel { swap_id } = &transaction.data else {
+        return Err(Error::InvalidTransaction(
+            "Expected SwapCancel transaction".to_string(),
+        ));
+    };
+    let swap_id = SwapId(*swap_id);
+    let swap = state
+        .get_swap(rotxn, &swap_id)?
+        .ok_or(Error::SwapNotFound { swap_id })?;
+    if swap.l2_recipient.is_some() {
+        return Err(InvalidSwapCancel::PreSpecified { swap_id }.into());
+    }
+    match swap.state {
+        SwapState::Pending
+        | SwapState::WaitingConfirmations(..)
+        | SwapState::ReadyToClaim => {}
+        SwapState::Completed => {
+            return Err(InvalidSwapCancel::Claimed { swap_id }.into());
+        }
+        SwapState::Cancelled => {
+            return Err(InvalidSwapCancel::AlreadyCancelled { swap_id }.into());
+        }
+    }
+    let height = validating_height(state, rotxn)?;
+    if let Some(expires_at) = swap.expires_at_height
+        && height >= expires_at
+    {
+        return Err(InvalidSwapCancel::Expired {
+            expires_at,
+            swap_id,
+        }
+        .into());
+    }
+    if let Some(reservation) = state.get_swap_reservation(rotxn, &swap_id)?
+        && reservation.is_live_at(swap.parent_chain, height)
+    {
+        return Err(InvalidSwapCancel::Reserved {
+            claimer: reservation.claimer,
+            swap_id,
+        }
+        .into());
+    }
+    let creator = swap
+        .l2_creator_address
+        .ok_or(InvalidSwapCancel::NoCreator { swap_id })?;
+    let mut spent_escrow = HashSet::new();
+    for (outpoint, _, spent_output) in filled_transaction.inputs() {
+        let Some(locked_swap_id) =
+            state.is_output_locked_to_swap(rotxn, outpoint)?
+        else {
+            continue;
+        };
+        if locked_swap_id != swap_id {
+            return Err(InvalidSwapCancel::LockedToOtherSwap {
+                locked_swap_id,
+                outpoint: *outpoint,
+            }
+            .into());
+        }
+        if spent_output.address != creator {
+            return Err(InvalidSwapCancel::EscrowNotToCreator {
+                outpoint: *outpoint,
+                swap_id,
+            }
+            .into());
+        }
+        spent_escrow.insert(OutPointKey::from(outpoint));
+    }
+    let mut locked_outputs = state
+        .locked_swap_outputs
+        .iter(rotxn)
+        .map_err(DbError::from)?;
+    while let Some((outpoint_key, locked_swap_id)) =
+        locked_outputs.next().map_err(DbError::from)?
+    {
+        if locked_swap_id == swap_id && !spent_escrow.contains(&outpoint_key) {
+            return Err(InvalidSwapCancel::EscrowNotSpent {
+                outpoint: outpoint_key.into(),
+                swap_id,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Validate a SwapClaim transaction in the mempool.
 ///
 /// The confirmations count from the `prev_main_hash` of the tip. The next block
@@ -498,10 +601,42 @@ pub fn validate_block_transaction(
         TxData::SwapAccept { .. } => {
             validate_swap_accept(state, rotxn, transaction, filled_transaction)
         }
+        TxData::SwapCancel { .. } => {
+            validate_swap_cancel(state, rotxn, transaction, filled_transaction)
+        }
         TxData::Regular => {
             validate_no_locked_outputs(state, rotxn, transaction)
         }
     }
+}
+
+/// The swap that `transaction` reserves or cancels, if any. A body holds at
+/// most one such transaction per swap.
+pub fn accepted_or_cancelled_swap(transaction: &Transaction) -> Option<SwapId> {
+    match &transaction.data {
+        TxData::SwapAccept { swap_id, .. } | TxData::SwapCancel { swap_id } => {
+            Some(SwapId(*swap_id))
+        }
+        TxData::Regular
+        | TxData::SwapClaim { .. }
+        | TxData::SwapCreate { .. } => None,
+    }
+}
+
+/// Reject a body with two transactions that each accept or cancel one swap.
+pub(in crate::state) fn validate_body_swap_conflicts<'a>(
+    transactions: impl IntoIterator<Item = &'a Transaction>,
+) -> Result<(), Error> {
+    let mut swap_ids = HashSet::new();
+    for swap_id in transactions
+        .into_iter()
+        .filter_map(accepted_or_cancelled_swap)
+    {
+        if !swap_ids.insert(swap_id) {
+            return Err(Error::SwapAcceptedOrCancelledTwice { swap_id });
+        }
+    }
+    Ok(())
 }
 
 /// Indices, across the block's spent outputs in body order, of each
@@ -541,6 +676,9 @@ pub fn validate_mempool_transaction(
         }
         TxData::SwapAccept { .. } => {
             validate_swap_accept(state, rotxn, transaction, filled_transaction)
+        }
+        TxData::SwapCancel { .. } => {
+            validate_swap_cancel(state, rotxn, transaction, filled_transaction)
         }
         TxData::Regular => {
             validate_no_locked_outputs(state, rotxn, transaction)
@@ -661,6 +799,21 @@ pub(in crate::state) fn connect_block_transaction(
             // is open, and is unreserved (or lapsed) at this height.
             state.reserve_swap(rwtxn, &swap_id, *l2_claimer_address, height)?;
         }
+        TxData::SwapCancel { swap_id } => {
+            let swap_id = SwapId(*swap_id);
+            let mut swap = state
+                .get_swap(rwtxn, &swap_id)?
+                .ok_or(Error::SwapNotFound { swap_id })?;
+            for (outpoint, _) in &filled.transaction.inputs {
+                if state.is_output_locked_to_swap(rwtxn, outpoint)?
+                    == Some(swap_id)
+                {
+                    state.unlock_output_from_swap(rwtxn, outpoint)?;
+                }
+            }
+            swap.state = SwapState::Cancelled;
+            state.save_swap(rwtxn, &swap)?;
+        }
         TxData::Regular => {}
     }
     Ok(())
@@ -712,6 +865,33 @@ pub(in crate::state) fn disconnect_block_transaction(
         TxData::SwapAccept { swap_id, .. } => {
             let swap_id = SwapId(*swap_id);
             state.clear_swap_reservation(rwtxn, &swap_id)?;
+        }
+        TxData::SwapCancel { swap_id } => {
+            let swap_id = SwapId(*swap_id);
+            let mut swap = state
+                .get_swap(rwtxn, &swap_id)?
+                .ok_or(Error::SwapNotFound { swap_id })?;
+            for (outpoint, _) in tx.inputs.iter().rev() {
+                let spent = state
+                    .stxos
+                    .try_get(rwtxn, &OutPointKey::from(outpoint))?
+                    .ok_or(Error::NoStxo {
+                        outpoint: *outpoint,
+                    })?;
+                match spent.output.content {
+                    OutputContent::SwapPending {
+                        swap_id: escrow_swap_id,
+                        ..
+                    } if escrow_swap_id == swap_id.0 => {
+                        state.lock_output_to_swap(rwtxn, outpoint, &swap_id)?;
+                    }
+                    OutputContent::SwapPending { .. }
+                    | OutputContent::Value(_)
+                    | OutputContent::Withdrawal { .. } => {}
+                }
+            }
+            swap.state = SwapState::Pending;
+            state.save_swap(rwtxn, &swap)?;
         }
         TxData::Regular => {}
     }
@@ -2223,6 +2403,31 @@ impl State {
                             );
                         }
                     }
+                    TxData::SwapCancel { swap_id } => {
+                        let swap_id = SwapId(*swap_id);
+                        if let Some(mut swap) =
+                            self.get_swap(rwtxn, &swap_id)?
+                        {
+                            for (outpoint, _) in &filled.transaction.inputs {
+                                if self
+                                    .is_output_locked_to_swap(rwtxn, outpoint)?
+                                    == Some(swap_id)
+                                {
+                                    self.unlock_output_from_swap(
+                                        rwtxn, outpoint,
+                                    )?;
+                                }
+                            }
+                            swap.state = SwapState::Cancelled;
+                            self.save_swap(rwtxn, &swap)?;
+                        } else {
+                            tracing::warn!(
+                                swap_id = %swap_id,
+                                block_height = height,
+                                "SwapCancel found but swap not found in database"
+                            );
+                        }
+                    }
                     TxData::Regular => {}
                 }
             }
@@ -3051,6 +3256,202 @@ mod tests {
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "accepting a pre-specified swap must be rejected, got {result:?}"
+        );
+    }
+
+    fn cancel_tx(
+        swap_id: SwapId,
+        escrow: &[(OutPoint, Output)],
+    ) -> (Transaction, FilledTransaction) {
+        let tx = Transaction {
+            inputs: escrow
+                .iter()
+                .map(|(outpoint, _)| (*outpoint, [0u8; 32]))
+                .collect::<Vec<_>>()
+                .into(),
+            proof: Default::default(),
+            outputs: vec![Output {
+                address: Address([5u8; 20]),
+                content: OutputContent::Value(sat(49_000)),
+            }]
+            .into(),
+            data: TxData::SwapCancel { swap_id: swap_id.0 },
+        };
+        let filled = FilledTransaction {
+            spent_utxos: escrow
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect(),
+            transaction: tx.clone(),
+        };
+        (tx, filled)
+    }
+
+    fn validate_cancel(
+        env: &Env,
+        state: &State,
+        tx: &Transaction,
+        filled: &FilledTransaction,
+    ) -> Result<(), Error> {
+        let rotxn = env.read_txn().unwrap();
+        validate_block_transaction(state, &rotxn, tx, filled, no_anchor())
+    }
+
+    #[test]
+    fn swap_cancel_frees_unreserved_open_swap() -> anyhow::Result<()> {
+        let (_dir, env, state, swap_id, outpoint, locked_output) =
+            open_swap_state(None);
+        set_height(&env, &state, 10);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        validate_cancel(&env, &state, &tx, &filled)?;
+
+        let mut rwtxn = env.write_txn()?;
+        connect_block_transaction(&state, &mut rwtxn, &filled, tx.txid(), 10)?;
+        anyhow::ensure!(
+            state.is_output_locked_to_swap(&rwtxn, &outpoint)?.is_none()
+        );
+        let swap = state.get_swap(&rwtxn, &swap_id)?.unwrap();
+        anyhow::ensure!(swap.state == SwapState::Cancelled);
+
+        state.stxos.put(
+            &mut rwtxn,
+            &OutPointKey::from(&outpoint),
+            &crate::types::SpentOutput {
+                output: filled.spent_utxos[0].clone(),
+                inpoint: crate::types::InPoint::Regular {
+                    txid: tx.txid(),
+                    vin: 0,
+                },
+            },
+        )?;
+        disconnect_block_transaction(&state, &mut rwtxn, &tx, tx.txid())?;
+        anyhow::ensure!(
+            state.is_output_locked_to_swap(&rwtxn, &outpoint)? == Some(swap_id)
+        );
+        let swap = state.get_swap(&rwtxn, &swap_id)?.unwrap();
+        anyhow::ensure!(swap.state == SwapState::Pending);
+        Ok(())
+    }
+
+    #[test]
+    fn swap_cancel_rejects_live_reservation() {
+        let (_dir, env, state, swap_id, outpoint, locked_output) =
+            open_swap_state(Some((Address([7u8; 20]), 10)));
+        set_height(&env, &state, 12);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapCancel(
+                    InvalidSwapCancel::Reserved { .. }
+                ))
+            ),
+            "cancel of a reserved swap must be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn swap_cancel_allowed_after_reservation_lapses() {
+        let (_dir, env, state, swap_id, outpoint, locked_output) =
+            open_swap_state(Some((Address([7u8; 20]), 10)));
+        let window = ParentChainType::Regtest.accept_expiration_blocks();
+        set_height(&env, &state, 10 + window);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn swap_cancel_rejects_claimed_swap() {
+        let SwapFixture {
+            _dir,
+            env,
+            state,
+            mut swap,
+            outpoint,
+            locked_output,
+        } = swap_fixture(None);
+        swap.mark_completed();
+        let mut rwtxn = env.write_txn().unwrap();
+        state.save_swap(&mut rwtxn, &swap).unwrap();
+        rwtxn.commit().unwrap();
+        set_height(&env, &state, 10);
+        let (tx, filled) = cancel_tx(swap.id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapCancel(
+                    InvalidSwapCancel::Claimed { .. }
+                ))
+            ),
+            "cancel of a claimed swap must be rejected, got {result:?}"
+        );
+    }
+
+    /// The fixed recipient may have paid on L1 already, with no reservation
+    #[test]
+    fn swap_cancel_rejects_pre_specified_swap() {
+        let (_dir, env, state, swap_id, outpoint, locked_output, _) =
+            pre_specified_swap_state();
+        set_height(&env, &state, 10);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapCancel(
+                    InvalidSwapCancel::PreSpecified { .. }
+                ))
+            ),
+            "cancel of a pre-specified swap must be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn swap_cancel_rejects_escrow_left_locked() {
+        let (_dir, env, state, swap_id, outpoint, locked_output) =
+            open_swap_state(None);
+        let second_outpoint = OutPoint::Regular {
+            txid: Txid([2u8; 32]),
+            vout: 0,
+        };
+        let mut rwtxn = env.write_txn().unwrap();
+        state
+            .lock_output_to_swap(&mut rwtxn, &second_outpoint, &swap_id)
+            .unwrap();
+        rwtxn.commit().unwrap();
+        set_height(&env, &state, 10);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapCancel(
+                    InvalidSwapCancel::EscrowNotSpent { .. }
+                ))
+            ),
+            "cancel that leaves escrow locked must be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn swap_cancel_rejects_escrow_of_another_owner() {
+        let (_dir, env, state, swap_id, outpoint, mut locked_output) =
+            open_swap_state(None);
+        locked_output.address = Address([9u8; 20]);
+        set_height(&env, &state, 10);
+        let (tx, filled) = cancel_tx(swap_id, &[(outpoint, locked_output)]);
+        let result = validate_cancel(&env, &state, &tx, &filled);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapCancel(
+                    InvalidSwapCancel::EscrowNotToCreator { .. }
+                ))
+            ),
+            "cancel of escrow that does not pay the creator must be rejected, got {result:?}"
         );
     }
 

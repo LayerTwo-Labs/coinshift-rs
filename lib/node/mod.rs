@@ -714,6 +714,7 @@ where
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
         let mut spent_utxos = HashSet::new();
+        let mut accepted_or_cancelled_swaps = HashSet::new();
         let main_tip_height = {
             let main_tip = self
                 .archive
@@ -730,6 +731,14 @@ where
                 transaction.transaction.inputs.iter().copied().collect();
             if !spent_utxos.is_disjoint(&inputs) {
                 // UTXO double spent
+                self.mempool
+                    .delete(&mut rwtxn, transaction.transaction.txid())?;
+                continue;
+            }
+            if let Some(swap_id) =
+                state::accepted_or_cancelled_swap(&transaction.transaction)
+                && accepted_or_cancelled_swaps.contains(&swap_id)
+            {
                 self.mempool
                     .delete(&mut rwtxn, transaction.transaction.txid())?;
                 continue;
@@ -789,6 +798,11 @@ where
                     .inputs
                     .iter()
                     .cloned(),
+            );
+            accepted_or_cancelled_swaps.extend(
+                state::accepted_or_cancelled_swap(
+                    &filled_transaction.transaction.transaction,
+                ),
             );
             returned_transactions.push(filled_transaction);
         }

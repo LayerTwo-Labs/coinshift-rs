@@ -5,7 +5,7 @@ use thiserror::Error;
 use transitive::Transitive;
 
 use crate::types::{
-    AmountOverflowError, AmountUnderflowError, BlockHash,
+    Address, AmountOverflowError, AmountUnderflowError, BlockHash,
     ComputeMerkleRootError, M6id, MerkleRoot, OutPoint, SwapId, Txid,
     UtreexoError, Version, WithdrawalBundleError, authorization,
 };
@@ -14,6 +14,34 @@ use crate::types::{
 #[error("utxo {outpoint} doesn't exist")]
 pub struct NoUtxo {
     pub outpoint: OutPoint,
+}
+
+/// Reasons to reject a `TxData::SwapCancel`
+#[derive(Debug, Error)]
+pub enum InvalidSwapCancel {
+    #[error("swap {swap_id} is already cancelled")]
+    AlreadyCancelled { swap_id: SwapId },
+    #[error("swap {swap_id} is already claimed")]
+    Claimed { swap_id: SwapId },
+    #[error("escrow output {outpoint} of swap {swap_id} is not unspent")]
+    EscrowNotSpent { outpoint: OutPoint, swap_id: SwapId },
+    #[error(
+        "escrow output {outpoint} of swap {swap_id} does not pay the creator"
+    )]
+    EscrowNotToCreator { outpoint: OutPoint, swap_id: SwapId },
+    #[error("swap {swap_id} expired at height {expires_at}")]
+    Expired { expires_at: u32, swap_id: SwapId },
+    #[error("input {outpoint} is locked to another swap {locked_swap_id}")]
+    LockedToOtherSwap {
+        locked_swap_id: SwapId,
+        outpoint: OutPoint,
+    },
+    #[error("swap {swap_id} has no creator address")]
+    NoCreator { swap_id: SwapId },
+    #[error("swap {swap_id} has a fixed recipient")]
+    PreSpecified { swap_id: SwapId },
+    #[error("swap {swap_id} is reserved for {claimer}")]
+    Reserved { claimer: Address, swap_id: SwapId },
 }
 
 #[derive(Debug, Error)]
@@ -234,6 +262,8 @@ pub enum Error {
     WrongPubKeyForAddress,
     #[error(transparent)]
     WithdrawalBundle(#[from] WithdrawalBundleError),
+    #[error("swap {swap_id} is accepted or cancelled twice in one body")]
+    SwapAcceptedOrCancelledTwice { swap_id: SwapId },
     #[error("Swap not found: {swap_id}")]
     SwapNotFound { swap_id: SwapId },
     #[error("SwapClaim carries no L1 payment proof")]
@@ -242,6 +272,8 @@ pub enum Error {
     L1Proof(#[from] super::l1_proof::Error),
     #[error("Only the swap creator can cancel or delete this swap")]
     SwapNotCreator,
+    #[error(transparent)]
+    InvalidSwapCancel(#[from] InvalidSwapCancel),
     #[error("Invalid transaction: {0}")]
     InvalidTransaction(String),
     #[error(
