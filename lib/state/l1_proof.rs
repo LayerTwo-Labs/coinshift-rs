@@ -7,54 +7,15 @@
 
 use std::str::FromStr as _;
 
-use bitcoin::script::Instruction;
-use borsh::{BorshDeserialize, BorshSerialize};
+pub use coinshift_types::l1_proof::{
+    COMMITMENT_LEN, L1PaymentProof, PROOF_VERSION, find_commitment,
+    parse_commitment, payment_commitment, payment_commitment_script,
+};
 use thiserror::Error;
 
 use crate::types::{
     Address, ParentChainType, Swap, SwapId, proto::mainchain::BlockHeaderInfo,
 };
-
-/// Prefix of the `OP_RETURN` commitment
-const COMMITMENT_MAGIC: &[u8; COMMITMENT_MAGIC_LEN] = b"CSFT";
-
-const COMMITMENT_MAGIC_LEN: usize = 4;
-
-const SWAP_ID_LEN: usize = 32;
-
-const ADDRESS_LEN: usize = 20;
-
-const COMMITMENT_LEN: usize = COMMITMENT_MAGIC_LEN + SWAP_ID_LEN + ADDRESS_LEN;
-
-const PROOF_VERSION: u8 = 0;
-
-/// Serialized in `TxData::SwapClaim::proof_data` with borsh.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct L1PaymentProof {
-    pub version: u8,
-    /// Consensus-encoded `bitcoin::MerkleBlock`, as `gettxoutproof` returns it
-    pub merkle_block: Vec<u8>,
-    /// Consensus-encoded payment, as `getrawtransaction` returns it
-    pub raw_tx: Vec<u8>,
-}
-
-impl L1PaymentProof {
-    pub fn new(merkle_block: Vec<u8>, raw_tx: Vec<u8>) -> Self {
-        Self {
-            version: PROOF_VERSION,
-            merkle_block,
-            raw_tx,
-        }
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        borsh::to_vec(self).expect("L1PaymentProof always serializes")
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        borsh::from_slice(bytes).map_err(Error::DecodeProof)
-    }
-}
 
 /// L1 payment that a valid proof shows
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,69 +121,13 @@ pub(in crate::state) trait MainchainView {
     ) -> Result<Option<BlockHeaderInfo>, crate::state::Error>;
 }
 
-/// Data of the `OP_RETURN` output that an L1 payment must have to claim
-/// `swap_id` for `claimer`
-pub fn payment_commitment(swap_id: &SwapId, claimer: &Address) -> Vec<u8> {
-    let mut data = Vec::with_capacity(COMMITMENT_LEN);
-    data.extend_from_slice(COMMITMENT_MAGIC);
-    data.extend_from_slice(&swap_id.0);
-    data.extend_from_slice(&claimer.0);
-    data
-}
-
-#[cfg(test)]
-pub(crate) fn commitment_script_for(
-    swap_id: &SwapId,
-    claimer: &Address,
-) -> bitcoin::ScriptBuf {
-    let data = payment_commitment(swap_id, claimer);
-    let push: &bitcoin::script::PushBytes = data
-        .as_slice()
-        .try_into()
-        .expect("commitment is far below the push size limit");
-    bitcoin::ScriptBuf::new_op_return(push)
-}
-
-/// Parse the commitment in an output script
-fn parse_commitment(script: &bitcoin::Script) -> Option<(SwapId, Address)> {
-    if !script.is_op_return() {
-        return None;
-    }
-    let mut instructions = script.instructions();
-    match instructions.next() {
-        Some(Ok(Instruction::Op(bitcoin::opcodes::all::OP_RETURN))) => {}
-        _ => return None,
-    }
-    let payload = match instructions.next() {
-        Some(Ok(Instruction::PushBytes(bytes))) => bytes.as_bytes(),
-        _ => return None,
-    };
-    let payload: &[u8; COMMITMENT_LEN] = payload.try_into().ok()?;
-    let (magic, payload) =
-        payload.split_first_chunk::<COMMITMENT_MAGIC_LEN>()?;
-    if magic != COMMITMENT_MAGIC {
-        return None;
-    }
-    let (swap_id, claimer) = payload.split_first_chunk::<SWAP_ID_LEN>()?;
-    let claimer: &[u8; ADDRESS_LEN] = claimer.try_into().ok()?;
-    Some((SwapId(*swap_id), Address(*claimer)))
-}
-
-/// First commitment in the outputs of `tx`
-pub(crate) fn find_commitment(
-    tx: &bitcoin::Transaction,
-) -> Option<(SwapId, Address)> {
-    tx.output
-        .iter()
-        .find_map(|out| parse_commitment(&out.script_pubkey))
-}
-
 /// Txid and claimer of the payment in a proof. This does not check the proof,
 /// so use it only for a claim in a block that the node accepted.
 pub(in crate::state) fn payment_summary(
     proof_bytes: &[u8],
 ) -> Result<(bitcoin::Txid, Address), Error> {
-    let proof = L1PaymentProof::from_bytes(proof_bytes)?;
+    let proof =
+        L1PaymentProof::from_bytes(proof_bytes).map_err(Error::DecodeProof)?;
     let tx: bitcoin::Transaction =
         bitcoin::consensus::deserialize(&proof.raw_tx)
             .map_err(Error::DecodeTransaction)?;
@@ -292,7 +197,8 @@ pub(in crate::state) fn verify(
         }
         .into());
     }
-    let proof = L1PaymentProof::from_bytes(proof_bytes)?;
+    let proof =
+        L1PaymentProof::from_bytes(proof_bytes).map_err(Error::DecodeProof)?;
     if proof.version != PROOF_VERSION {
         return Err(Error::Version(proof.version).into());
     }
@@ -597,7 +503,7 @@ mod tests {
     fn commitment_round_trips() {
         let swap_id = SwapId([3u8; 32]);
         let claimer = Address([4u8; 20]);
-        let script = commitment_script_for(&swap_id, &claimer);
+        let script = payment_commitment_script(&swap_id, &claimer);
         assert_eq!(parse_commitment(&script), Some((swap_id, claimer)));
         assert_eq!(
             payment_commitment(&swap_id, &claimer).len(),
@@ -613,7 +519,7 @@ mod tests {
         let payment = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &claimer)),
+            Some(payment_commitment_script(&swap.id, &claimer)),
         );
         let (view, block, hashes) = scenario(payment.clone());
         let proof = proof_for(&block, &payment);
@@ -648,7 +554,7 @@ mod tests {
         let payment = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([4u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([4u8; 20]))),
         );
         let (view, _block, hashes) = scenario(payment.clone());
         // A block the node never saw: same payment, different parent.
@@ -672,7 +578,7 @@ mod tests {
         let payment = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([4u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([4u8; 20]))),
         );
         let (mut view, block, hashes) = scenario(payment.clone());
         // A sibling of the payment block at the same height, known to the
@@ -715,14 +621,14 @@ mod tests {
         let honest = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([4u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([4u8; 20]))),
         );
         let (view, block, hashes) = scenario(honest.clone());
         // The merkle block does not have the txid of this payment
         let forged = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([6u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([6u8; 20]))),
         );
         let mut proof =
             L1PaymentProof::from_bytes(&proof_for(&block, &honest)).unwrap();
@@ -750,7 +656,7 @@ mod tests {
                 payment(
                     &recipient(),
                     swap.l1_amount - bitcoin::Amount::ONE_SAT,
-                    Some(commitment_script_for(&swap.id, &claimer)),
+                    Some(payment_commitment_script(&swap.id, &claimer)),
                 ),
                 "pays",
             ),
@@ -759,7 +665,10 @@ mod tests {
                 payment(
                     &recipient(),
                     swap.l1_amount,
-                    Some(commitment_script_for(&SwapId([12u8; 32]), &claimer)),
+                    Some(payment_commitment_script(
+                        &SwapId([12u8; 32]),
+                        &claimer,
+                    )),
                 ),
                 "commits to swap",
             ),
@@ -788,7 +697,7 @@ mod tests {
         let wrong = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([4u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([4u8; 20]))),
         );
         let (view, block, hashes) = scenario(wrong.clone());
         let err = verify(
@@ -807,7 +716,7 @@ mod tests {
         let right = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &recipient_l2)),
+            Some(payment_commitment_script(&swap.id, &recipient_l2)),
         );
         let (view, block, hashes) = scenario(right.clone());
         let verified = verify(
@@ -827,7 +736,7 @@ mod tests {
         let payment = payment(
             &recipient(),
             swap.l1_amount,
-            Some(commitment_script_for(&swap.id, &Address([4u8; 20]))),
+            Some(payment_commitment_script(&swap.id, &Address([4u8; 20]))),
         );
         let (view, block, hashes) = scenario(payment.clone());
         let proof = proof_for(&block, &payment);
