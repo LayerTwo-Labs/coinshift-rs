@@ -602,6 +602,14 @@ async fn swap_creation_open_fill_task(
     sidechain.bmm_single(&mut enforcer_post_setup).await?;
     sleep(std::time::Duration::from_millis(500)).await;
 
+    anyhow::ensure!(
+        sidechain
+            .rpc_client
+            .get_swap_reservation(swap_id)
+            .await?
+            .is_none(),
+        "an open swap must have no reservation before the accept"
+    );
     let accept_txid = sidechain
         .rpc_client
         .accept_swap(swap_id, Some(claimer_address), Some(0))
@@ -609,6 +617,17 @@ async fn swap_creation_open_fill_task(
     tracing::info!(swap_id = %swap_id, %accept_txid, "Reserved open swap");
     sidechain.bmm_single(&mut enforcer_post_setup).await?;
     sleep(std::time::Duration::from_millis(500)).await;
+    let reservation = sidechain
+        .rpc_client
+        .get_swap_reservation(swap_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the accept must reserve the swap"))?;
+    let accept_height = sidechain.rpc_client.getblockcount().await? - 1;
+    anyhow::ensure!(
+        reservation.claimer == claimer_address
+            && reservation.accepted_at_height == accept_height,
+        "the reservation must name the claimer at the accept height: {reservation:?}"
+    );
 
     // Now Bob pays on L1
     let l1_txid = pay_swap_on_l1(

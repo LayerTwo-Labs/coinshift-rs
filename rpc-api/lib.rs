@@ -29,8 +29,8 @@ pub mod node {
         Address, Authorization, Authorized, Block, BlockHash, BlockIndex,
         BlockIndexOutput, BlockIndexSpend, BlockIndexTx, Body, Header, InPoint,
         M6id, MempoolTx, MerkleRoot, OutPoint, Output, OutputContent,
-        PointedOutput, SpentOutput, Transaction, TxData, Txid,
-        WithdrawalBundle, WithdrawalBundleStatus,
+        PointedOutput, SpentOutput, SwapId, SwapReservation, Transaction,
+        TxData, Txid, WithdrawalBundle, WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
         state::WithdrawalBundleInfo,
     };
@@ -356,6 +356,15 @@ pub mod node {
             &self,
             addresses: HashSet<Address>,
         ) -> RpcResult<Vec<PointedOutput<SpentOutput>>>;
+
+        /// Get the on-chain reservation of a swap, if any. A reservation
+        /// lapses `accept_expiration_blocks` after `accepted_at_height`.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "get_swap_reservation")]
+        async fn get_swap_reservation(
+            &self,
+            swap_id: SwapId,
+        ) -> RpcResult<Option<SwapReservation>>;
 
         /// Get transaction by txid
         #[method(name = "get_transaction")]
