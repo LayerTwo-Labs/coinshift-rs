@@ -1,7 +1,7 @@
 //! Test that the same L1 txid cannot be associated with more than one swap.
 //!
 //! Enforces the check described in COINSHIFT_HOW_IT_WORKS.md: get_swap_by_l1_txid
-//! is used before accepting an L1 tx (in query_and_update_swap and update_swap_l1_txid).
+//! is used before accepting an L1 tx (in update_swap_l1_txid).
 
 use bip300301_enforcer_integration_tests::{
     integration_test::deposit,

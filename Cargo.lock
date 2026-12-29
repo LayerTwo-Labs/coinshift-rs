@@ -1280,6 +1280,7 @@ dependencies = [
  "rcgen",
  "reserve-port",
  "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",

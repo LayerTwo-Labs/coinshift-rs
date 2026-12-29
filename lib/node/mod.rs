@@ -17,6 +17,7 @@ use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
     net::{DialKnownPeersHandle, Net},
+    parent_chain_rpc::RpcConfig,
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
@@ -35,6 +36,8 @@ use crate::{
 
 pub(crate) mod error;
 pub use error::Error;
+mod l1_payment_search;
+pub use l1_payment_search::L1PaymentSearch;
 mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
@@ -49,9 +52,6 @@ pub struct Config {
     pub network: Network,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
-    /// L1 RPC config JSON (e.g. l1_rpc_configs.json). When set, the node
-    /// checks the L1 transactions of pending swaps.
-    pub l1_rpc_config_path: Option<PathBuf>,
 }
 
 /// A long-running task that stopped with an error
@@ -172,7 +172,6 @@ where
             network,
             add_peers,
             server_names,
-            l1_rpc_config_path,
         } = config;
         let env_path = datadir.join("data.mdb");
         // let _ = std::fs::remove_dir_all(&env_path);
@@ -240,7 +239,6 @@ where
             runtime,
             env.clone(),
             archive.clone(),
-            l1_rpc_config_path,
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
@@ -329,6 +327,17 @@ where
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Search the next L1 blocks for the payments of pending swaps, with the L1
+    /// node at `rpc_config`. Returns `true` if more blocks remain.
+    /// This function blocks.
+    pub fn search_l1_payments(
+        &self,
+        search: &mut L1PaymentSearch,
+        rpc_config: RpcConfig,
+    ) -> Result<bool, Error> {
+        search.search_next(&self.env, &self.archive, &self.state, rpc_config)
     }
 
     /// Borrow the CUSF mainchain client

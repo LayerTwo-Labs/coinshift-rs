@@ -23,6 +23,7 @@ libtest-mimic = { workspace = true }
 rcgen = { workspace = true }
 reserve-port = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 coinshift = { path = "../lib", features = ["clap"] }
 coinshift_app_rpc_api = { path = "../rpc-api" }

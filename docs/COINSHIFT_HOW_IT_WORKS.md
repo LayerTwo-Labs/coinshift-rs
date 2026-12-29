@@ -35,16 +35,16 @@ Coinshift is a trustless swap system for a BIP300-style sidechain that enables p
 │                              │                                 │
 │                              ▼                                 │
 │ ┌──────────────────────────────────────────────────────────┐  │
-│ │ L1 Monitoring (lib/state/two_way_peg_data.rs)            │  │
-│ │ - process_coinshift_transactions() during 2WPD connect   │  │
-│ │ - query_and_update_swap(): RPC match, update state       │  │
+│ │ L1 Monitoring (lib/node/l1_payment_search.rs)            │  │
+│ │ - Background task, not a part of block connection        │  │
+│ │ - search_next(): read L1 blocks, update state            │  │
 │ └──────────────────────────────────────────────────────────┘  │
 │                              │                                 │
 │                              ▼                                 │
 │ ┌──────────────────────────────────────────────────────────┐  │
 │ │ RPC Client (lib/parent_chain_rpc.rs)                      │  │
 │ │ - Query swap target chain (Signet, Mainnet, Regtest…)    │  │
-│ │ - find_transactions_by_address_and_amount()              │  │
+│ │ - get_block()                                            │  │
 │ │ - get_transaction(), get_transaction_confirmations()     │  │
 │ └──────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
@@ -102,7 +102,9 @@ Coinshift is a trustless swap system for a BIP300-style sidechain that enables p
    `createrawtransaction`. The escrow goes to the committed address. For a
    pre-specified swap, that address must be `l2_recipient`.
 
-2. **Local monitoring.** A node with an L1 RPC config finds the payment and
+2. **Local monitoring.** A node with an L1 RPC config reads each L1 block, up to
+   the mainchain parent of the sidechain tip. It finds the payment by its
+   commitment, so the L1 node needs no wallet for Alice's address. The node
    records `l1_txid`, `l2_claimer_address` and `SwapState`. Block validation
    does not read these values.
 
@@ -289,7 +291,7 @@ There is **no** `merkle_proof_verified` field in the current struct.
 | What | Where |
 |------|--------|
 | Block processing | `lib/state/block.rs` — SwapCreate (lock), SwapClaim (unlock, complete) |
-| L1 monitoring | `lib/state/two_way_peg_data.rs::process_coinshift_transactions()` during 2WPD connect |
+| L1 monitoring | `lib/node/l1_payment_search.rs`, from the background task in `app/app.rs` |
 | RPC client | `lib/parent_chain_rpc.rs` (not `bitcoin_rpc.rs` in this repo) |
 | Swap validation | `lib/state/swap.rs` — `validate_swap_create`, `validate_swap_claim`, `validate_no_locked_outputs` |
 | State persistence | `lib/state/mod.rs` — `save_swap`, `update_swap_l1_txid`, `get_swap_by_l1_txid`, etc. |

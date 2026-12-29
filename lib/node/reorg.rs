@@ -1,7 +1,5 @@
 //! Connect, disconnect, and reorganize sidechain tips
 
-use std::path::Path;
-
 use error_fatality::Fatality as _;
 use fallible_iterator::FallibleIterator;
 use nonempty::NonEmpty;
@@ -11,10 +9,9 @@ use crate::{
     archive::Archive,
     mempool::MemPool,
     node::error::net_task::Error,
-    parent_chain_rpc::{self, RpcConfig},
     state::{self, State},
     types::{
-        BlockHash, Body, Header, MerkleRoot, ParentChainType, Tip,
+        BlockHash, Body, Header, MerkleRoot, Tip,
         authorization::BatchVerificationContext, proto::mainchain,
     },
 };
@@ -29,7 +26,6 @@ fn connect_tip(
     header: &Header,
     body: &Body,
     two_way_peg_data: &mainchain::TwoWayPegData,
-    l1_rpc_config_path: Option<&Path>,
 ) -> Result<(), Error> {
     let block_hash = header.hash();
     let prev_main_height =
@@ -62,19 +58,7 @@ fn connect_tip(
         )?;
     }
     let () = state.connect_header(rwtxn, header)?;
-    {
-        let rpc_config_getter = l1_rpc_config_path.map(|path| {
-            move |chain: ParentChainType| {
-                parent_chain_rpc::load_rpc_config_from_path(path, chain)
-            }
-        });
-        let () = state.connect_swaps(
-            rwtxn,
-            rpc_config_getter
-                .as_ref()
-                .map(|getter| getter as &dyn Fn(_) -> Option<RpcConfig>),
-        )?;
-    }
+    let () = state.connect_swaps(rwtxn)?;
     // Withdrawal bundles are constructed AFTER the block's
     // transactions, so that txs in this block can still cancel
     // withdrawal outputs before they are selected.
@@ -341,7 +325,6 @@ pub(in crate::node) fn reorg_to_tip<ThreadLocalStorage>(
     mempool: &MemPool,
     state: &State,
     new_tip: Tip,
-    l1_rpc_config_path: Option<&Path>,
 ) -> Result<bool, Error> {
     let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
     let tip_height = state.try_get_height(&rwtxn)?;
@@ -396,7 +379,6 @@ pub(in crate::node) fn reorg_to_tip<ThreadLocalStorage>(
             &header,
             &body,
             &two_way_peg_data,
-            l1_rpc_config_path,
         ) {
             Ok(()) => (),
             Err(err) => {

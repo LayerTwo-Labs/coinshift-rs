@@ -171,7 +171,7 @@ pub fn payment_commitment(swap_id: &SwapId, claimer: &Address) -> Vec<u8> {
 }
 
 #[cfg(test)]
-pub(in crate::state) fn commitment_script_for(
+pub(crate) fn commitment_script_for(
     swap_id: &SwapId,
     claimer: &Address,
 ) -> bitcoin::ScriptBuf {
@@ -184,9 +184,7 @@ pub(in crate::state) fn commitment_script_for(
 }
 
 /// Parse the commitment in an output script
-pub(crate) fn parse_commitment(
-    script: &bitcoin::Script,
-) -> Option<(SwapId, Address)> {
+fn parse_commitment(script: &bitcoin::Script) -> Option<(SwapId, Address)> {
     if !script.is_op_return() {
         return None;
     }
@@ -230,6 +228,52 @@ pub(in crate::state) fn payment_summary(
             .map_err(Error::DecodeTransaction)?;
     let (_, claimer) = find_commitment(&tx).ok_or(Error::NoCommitment)?;
     Ok((tx.compute_txid(), claimer))
+}
+
+/// Check that `tx` pays `swap` and commits to it. Returns the L2 address that
+/// the payment commits to.
+pub(crate) fn check_payment(
+    tx: &bitcoin::Transaction,
+    swap: &Swap,
+) -> Result<Address, Error> {
+    let network = swap.parent_chain.to_bitcoin_network();
+    let recipient_script =
+        bitcoin::Address::from_str(&swap.l1_recipient_address)
+            .and_then(|addr| addr.require_network(network))
+            .map_err(|source| Error::RecipientAddress {
+                address: swap.l1_recipient_address.clone(),
+                source,
+            })?
+            .script_pubkey();
+    let paid = tx
+        .output
+        .iter()
+        .filter(|out| out.script_pubkey == recipient_script)
+        .map(|out| out.value)
+        .try_fold(bitcoin::Amount::ZERO, |acc, v| acc.checked_add(v))
+        .unwrap_or(bitcoin::Amount::MAX_MONEY);
+    if paid < swap.l1_amount {
+        return Err(Error::Underpaid {
+            paid,
+            required: swap.l1_amount,
+        });
+    }
+
+    let (committed_swap, claimer) =
+        find_commitment(tx).ok_or(Error::NoCommitment)?;
+    if committed_swap != swap.id {
+        return Err(Error::WrongSwap(committed_swap));
+    }
+    if let Some(recipient) = swap.l2_recipient
+        && recipient != claimer
+    {
+        return Err(Error::ClaimerMismatch {
+            committed: claimer,
+            recipient,
+        });
+    }
+
+    Ok(claimer)
 }
 
 /// Check a proof for `swap`. `anchor` is the `prev_main_hash` of the L2 block,
@@ -315,44 +359,7 @@ pub(in crate::state) fn verify(
         return Err(Error::TxNotProven(txid).into());
     }
 
-    let network = swap.parent_chain.to_bitcoin_network();
-    let recipient_script =
-        bitcoin::Address::from_str(&swap.l1_recipient_address)
-            .and_then(|addr| addr.require_network(network))
-            .map_err(|source| Error::RecipientAddress {
-                address: swap.l1_recipient_address.clone(),
-                source,
-            })?
-            .script_pubkey();
-    let paid = tx
-        .output
-        .iter()
-        .filter(|out| out.script_pubkey == recipient_script)
-        .map(|out| out.value)
-        .try_fold(bitcoin::Amount::ZERO, |acc, v| acc.checked_add(v))
-        .unwrap_or(bitcoin::Amount::MAX_MONEY);
-    if paid < swap.l1_amount {
-        return Err(Error::Underpaid {
-            paid,
-            required: swap.l1_amount,
-        }
-        .into());
-    }
-
-    let (committed_swap, claimer) =
-        find_commitment(&tx).ok_or(Error::NoCommitment)?;
-    if committed_swap != swap.id {
-        return Err(Error::WrongSwap(committed_swap).into());
-    }
-    if let Some(recipient) = swap.l2_recipient
-        && recipient != claimer
-    {
-        return Err(Error::ClaimerMismatch {
-            committed: claimer,
-            recipient,
-        }
-        .into());
-    }
+    let claimer = check_payment(&tx, swap)?;
 
     Ok(VerifiedL1Payment {
         txid,

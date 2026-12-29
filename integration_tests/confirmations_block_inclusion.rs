@@ -1,8 +1,7 @@
 //! Test that we reject unconfirmed L1 transactions (confirmations == 0)
 //! and require block inclusion, as in COINSHIFT_HOW_IT_WORKS.md.
 //!
-//! - query_and_update_swap: only accepts matches with confirmations > 0 and
-//!   blockheight.is_some().
+//! - The L1 payment search reads only blocks, so it finds no unconfirmed payment.
 //! - update_swap_l1_txid: rejects confirmations == 0.
 
 use bip300301_enforcer_integration_tests::{

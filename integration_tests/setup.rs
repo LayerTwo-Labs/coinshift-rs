@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     time::Duration,
@@ -10,7 +12,10 @@ use bip300301_enforcer_integration_tests::{
     util::AbortOnDrop,
 };
 use bip300301_enforcer_lib::types::SidechainNumber;
-use coinshift::types::{Network, OutputContent, PointedOutput};
+use coinshift::{
+    parent_chain_rpc::RpcConfig,
+    types::{Network, OutputContent, ParentChainType, PointedOutput},
+};
 use coinshift_app_rpc_api::{node::RpcClient as _, wallet::RpcClient as _};
 use futures::{TryFutureExt as _, channel::mpsc, future};
 use reserve_port::ReservedPort;
@@ -38,6 +43,8 @@ impl ReservedPorts {
 pub struct Init {
     pub coinshift_app: PathBuf,
     pub data_dir_suffix: Option<String>,
+    /// L1 node that finds the payments of swaps
+    pub l1_rpc_config: Option<RpcConfig>,
     /// Reach the enforcer over TLS, instead of plain h2c
     pub mainchain_tls: Option<MainchainTls>,
     /// More arguments for the coinshift binary, such as
@@ -53,6 +60,7 @@ impl Init {
         Self {
             coinshift_app,
             data_dir_suffix: None,
+            l1_rpc_config: None,
             mainchain_tls: None,
             extra_args: Vec::new(),
         }
@@ -87,6 +95,10 @@ pub enum SetupError {
     ReservePort(#[from] reserve_port::Error),
     #[error(transparent)]
     RpcClient(#[from] jsonrpsee::core::ClientError),
+    #[error("Failed to serialize the L1 RPC config")]
+    SerializeL1RpcConfig(#[source] serde_json::Error),
+    #[error("Failed to write the L1 RPC config")]
+    WriteL1RpcConfig(#[source] std::io::Error),
 }
 
 #[derive(Debug, Error)]
@@ -196,6 +208,32 @@ impl Sidechain for PostSetup {
         };
         std::fs::create_dir(&coinshift_dir)
             .map_err(Self::SetupError::CreateCoinshiftDir)?;
+        // The app reads the L1 RPC config from the data directory of the user
+        let user_data_dir = if cfg!(target_os = "macos") {
+            coinshift_dir.join("Library/Application Support")
+        } else {
+            coinshift_dir.join(".local/share")
+        };
+        if let Some(rpc_config) = init.l1_rpc_config {
+            let config_dir = user_data_dir.join("coinshift");
+            let configs =
+                HashMap::from([(ParentChainType::Regtest, rpc_config)]);
+            let configs = serde_json::to_vec(&configs)
+                .map_err(Self::SetupError::SerializeL1RpcConfig)?;
+            std::fs::create_dir_all(&config_dir)
+                .and_then(|()| {
+                    std::fs::write(
+                        config_dir.join("l1_rpc_configs.json"),
+                        configs,
+                    )
+                })
+                .map_err(Self::SetupError::WriteL1RpcConfig)?;
+        }
+        let envs = [
+            ("HOME", coinshift_dir.clone()),
+            ("XDG_DATA_HOME", user_data_dir),
+        ]
+        .map(|(name, path)| (OsString::from(name), path.into_os_string()));
         let coinshift_app = CoinshiftApp {
             path: init.coinshift_app,
             data_dir: coinshift_dir,
@@ -216,8 +254,8 @@ impl Sidechain for PostSetup {
             rpc_port: reserved_ports.rpc.port(),
         };
         let coinshift_app_task = coinshift_app
-            .spawn_command_with_args::<String, String, _, _, _>(
-                [],
+            .spawn_command_with_args::<OsString, String, _, _, _>(
+                envs,
                 init.extra_args,
                 {
                     let res_tx = res_tx.clone();
