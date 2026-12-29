@@ -1275,6 +1275,7 @@ dependencies = [
  "hyper-util",
  "jsonrpsee",
  "libtest-mimic",
+ "rand 0.10.5",
  "rcgen",
  "reserve-port",
  "serde",

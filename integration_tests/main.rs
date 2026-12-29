@@ -7,6 +7,7 @@ use tracing_subscriber::{filter as tracing_filter, layer::SubscriberExt};
 mod block_index;
 mod block_template;
 mod confirmations_block_inclusion;
+mod external_signer;
 mod ibd;
 mod integration_test;
 mod l1_payment_detection;

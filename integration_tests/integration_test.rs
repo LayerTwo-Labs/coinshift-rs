@@ -16,6 +16,7 @@ use crate::{
     block_index::block_index_trial,
     block_template::block_template_trial,
     confirmations_block_inclusion::confirmations_block_inclusion_trial,
+    external_signer::external_signer_trial,
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
@@ -245,6 +246,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         swap_cancel_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        external_signer_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
