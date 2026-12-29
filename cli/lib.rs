@@ -9,6 +9,7 @@ use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
 use coinshift::parent_chain_rpc::RpcConfig;
 use coinshift_app_rpc_api::{
     coinshift::RpcClient as _,
+    logger::{RedactingLoggerLayer, is_loggable},
     node::{PrivateRpcClient as _, RpcClient as _, get_block::RpcClient as _},
     typewit::const_marker::Bool,
     wallet::RpcClient as _,
@@ -17,7 +18,7 @@ use coinshift_types::{
     Address, M6id, ParentChainType, SwapId, Txid, net::PeerAddress,
     wallet::TransferDests,
 };
-use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt as _};
 
 fn l1_config_path() -> PathBuf {
     dirs::data_dir()
@@ -707,7 +708,9 @@ fn set_tracing_subscriber() -> anyhow::Result<()> {
         .with_file(true)
         .with_line_number(true);
 
-    let subscriber = tracing_subscriber::registry().with(stdout_layer);
+    let subscriber = tracing_subscriber::registry()
+        .with(filter_fn(is_loggable))
+        .with(stdout_layer);
     tracing::subscriber::set_global_default(subscriber)?;
     Ok(())
 }
@@ -730,7 +733,7 @@ impl Cli {
             ))
             .set_rpc_middleware(
                 jsonrpsee::core::middleware::RpcServiceBuilder::new()
-                    .rpc_logger(1024),
+                    .layer(RedactingLoggerLayer::new(1024)),
             )
             .set_headers(HeaderMap::from_iter([(
                 http::header::HeaderName::from_static("x-request-id"),
