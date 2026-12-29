@@ -1,9 +1,6 @@
-//! Test that swap L1 verification uses RPC only (no BMM / header chain / merkle proof).
-//!
-//! Documents COINSHIFT_HOW_IT_WORKS.md item 3: BMM reports, header chain, and
-//! merkle proof are not used for swap L1 verification in this repo. A swap can
-//! reach ReadyToClaim with only RPC-based L1 tx detection (or manual
-//! update_swap_l1_txid).
+//! Test that `update_swap_l1_txid` can move a swap to `ReadyToClaim` without an
+//! L1 RPC config. This state is local to the node; a claim needs a proof of the
+//! L1 payment.
 
 use bip300301_enforcer_integration_tests::{
     integration_test::deposit,
@@ -70,7 +67,7 @@ async fn l1_verification_rpc_only_task(
         .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
         .await?;
 
-    let l1_recipient = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     let (swap_id, txid) = sidechain
         .rpc_client

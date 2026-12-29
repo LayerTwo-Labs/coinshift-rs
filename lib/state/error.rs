@@ -236,6 +236,10 @@ pub enum Error {
     WithdrawalBundle(#[from] WithdrawalBundleError),
     #[error("Swap not found: {swap_id}")]
     SwapNotFound { swap_id: SwapId },
+    #[error("SwapClaim carries no L1 payment proof")]
+    MissingL1Proof,
+    #[error(transparent)]
+    L1Proof(#[from] super::l1_proof::Error),
     #[error("Only the swap creator can cancel or delete this swap")]
     SwapNotCreator,
     #[error("Invalid transaction: {0}")]

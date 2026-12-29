@@ -26,6 +26,10 @@ pub fn show_l2_amount(amount: bitcoin::Amount) -> String {
     amount.to_string_in(bitcoin::Denomination::Bitcoin)
 }
 
+pub fn parent_chain_label(chain: coinshift::types::ParentChainType) -> String {
+    format!("{} ({})", chain.coin_name(), chain.ticker())
+}
+
 /// Show an L1 amount with the parent-chain abbreviation prefix.
 pub fn show_l1_amount(
     amount: bitcoin::Amount,

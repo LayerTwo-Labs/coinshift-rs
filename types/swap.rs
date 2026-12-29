@@ -5,7 +5,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{Address, BlockHash};
+use crate::{Address, BlockHash, Network};
 
 /// 32-byte swap identifier
 #[derive(
@@ -86,9 +86,9 @@ pub enum SwapDirection {
     L2ToL1,
 }
 
-/// Parent chain type for swaps
-/// Note: This can be different from the sidechain's mainchain network.
-/// For example, sidechain may be on Regtest, but swaps can target Signet, Mainnet, etc.
+/// Parent chain type for swaps.
+/// Swaps must target the mainchain of the sidechain, see
+/// [`ParentChainType::for_network`].
 #[derive(
     BorshSerialize,
     BorshDeserialize,
@@ -116,6 +116,16 @@ pub enum ParentChainType {
 }
 
 impl ParentChainType {
+    /// The mainchain of a sidechain on `network`. Nodes hold only the headers
+    /// of this chain, so they can check L1 payments on no other chain.
+    pub const fn for_network(network: Network) -> Self {
+        match network {
+            Network::Betanet => Self::BTC,
+            Network::Regtest => Self::Regtest,
+            Network::Signet => Self::Signet,
+        }
+    }
+
     /// Get default required confirmations for this chain
     pub fn default_confirmations(&self) -> u32 {
         match self {
@@ -343,7 +353,8 @@ impl SwapReservation {
     }
 }
 
-/// Swap transaction ID representation
+/// Swap transaction ID representation.
+/// The bytes are in the order that Bitcoin Core and block explorers print.
 #[derive(
     BorshSerialize,
     BorshDeserialize,
@@ -363,22 +374,15 @@ pub enum SwapTxId {
     Hash(Vec<u8>),
 }
 
-/// Reverse bytes in place (used for Bitcoin txid RPC order ↔ canonical order).
-fn reverse_32(buf: &mut [u8; 32]) {
-    buf.reverse();
-}
-
 fn reversed_32(bytes: &[u8; 32]) -> [u8; 32] {
     let mut out = *bytes;
-    reverse_32(&mut out);
+    out.reverse();
     out
 }
 
 impl SwapTxId {
-    /// Create from a bitcoin::Txid (RPC/internal byte order). Stored in canonical order.
     pub fn from_bitcoin_txid(txid: &bitcoin::Txid) -> Self {
-        let rpc_order = *txid.as_ref();
-        Self::Hash32(reversed_32(&rpc_order))
+        Self::Hash32(reversed_32(txid.as_ref()))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
@@ -391,8 +395,8 @@ impl SwapTxId {
         }
     }
 
-    /// Parse L1 txid from a hex string in **canonical** order (natural hash order,
-    /// e.g. as shown by block explorers). Requires exactly 64 hex characters (32 bytes).
+    /// Parse L1 txid from a hex string, as Bitcoin Core and block explorers
+    /// print it. Requires exactly 64 hex characters (32 bytes).
     pub fn from_hex(hex_str: &str) -> Result<Self, String> {
         let s = hex_str.trim();
         if s.len() != 64 {
@@ -412,30 +416,6 @@ impl SwapTxId {
         Ok(Self::from_bytes(&bytes))
     }
 
-    /// Parse L1 txid from a hex string in **RPC** order (e.g. as returned by Bitcoin Core
-    /// getrawtransaction / listunspent). Converts to canonical order for storage.
-    pub fn from_hex_rpc(hex_str: &str) -> Result<Self, String> {
-        let s = hex_str.trim();
-        if s.len() != 64 {
-            return Err(format!(
-                "L1 txid must be exactly 64 hex characters (32 bytes), got {}",
-                s.len()
-            ));
-        }
-        let bytes =
-            const_hex::decode(s).map_err(|e| format!("Invalid hex: {e}"))?;
-        if bytes.len() != 32 {
-            return Err(format!(
-                "Decoded L1 txid must be 32 bytes, got {}",
-                bytes.len()
-            ));
-        }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        reverse_32(&mut arr);
-        Ok(Self::Hash32(arr))
-    }
-
     pub fn to_bitcoin_txid(&self) -> Option<bitcoin::Txid> {
         match self {
             Self::Hash32(hash) => {
@@ -445,24 +425,10 @@ impl SwapTxId {
         }
     }
 
-    /// Hex encoding in **canonical** order (for display and user-facing APIs).
+    /// Hex encoding, as Bitcoin Core and block explorers print it.
     pub fn to_hex(&self) -> String {
         match self {
             Self::Hash32(hash) => const_hex::encode(hash),
-            Self::Hash(bytes) => const_hex::encode(bytes),
-        }
-    }
-
-    /// Hex encoding in **RPC** order (for Bitcoin Core getrawtransaction, etc.).
-    pub fn to_hex_rpc(&self) -> String {
-        match self {
-            Self::Hash32(hash) => const_hex::encode(reversed_32(hash)),
-            Self::Hash(bytes) if bytes.len() == 32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(bytes);
-                reverse_32(&mut arr);
-                const_hex::encode(arr)
-            }
             Self::Hash(bytes) => const_hex::encode(bytes),
         }
     }
@@ -575,19 +541,18 @@ mod tests {
     }
 
     #[test]
-    fn txid_canonical_vs_rpc_byte_order() {
-        // Canonical (block explorer) vs RPC (Bitcoin Core) are byte-reversed
-        let canonical =
-            "ceaa5bbe14a2fe2658115f32ea90a11c073a5028df5713adbcdb35c70c3e9127";
-        let rpc_order =
+    fn bitcoin_txid_keeps_the_printed_hex() -> anyhow::Result<()> {
+        let hex =
             "27913e0cc735dbbcad1357df28503a071ca190ea325f115826fea214be5baace";
-        let from_canonical = SwapTxId::from_hex(canonical).unwrap();
-        let from_rpc = SwapTxId::from_hex_rpc(rpc_order).unwrap();
-        assert_eq!(from_canonical.to_hex(), from_rpc.to_hex());
-        assert_eq!(from_canonical.to_hex(), canonical);
-        assert_eq!(from_canonical.to_hex_rpc(), rpc_order);
-        assert_eq!(from_rpc.to_hex(), canonical);
-        assert_eq!(from_rpc.to_hex_rpc(), rpc_order);
+        let txid: bitcoin::Txid = hex.parse()?;
+        let swap_txid = SwapTxId::from_bitcoin_txid(&txid);
+        assert_eq!(swap_txid.to_hex(), hex);
+        assert_eq!(
+            SwapTxId::from_hex(hex).map_err(anyhow::Error::msg)?,
+            swap_txid
+        );
+        assert_eq!(swap_txid.to_bitcoin_txid(), Some(txid));
+        Ok(())
     }
 
     fn make_swap(

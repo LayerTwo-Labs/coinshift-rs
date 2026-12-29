@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use coinshift::parent_chain_rpc::{
     ParentChainRpcClient, btc_rpc_value_to_sats,
 };
@@ -528,118 +526,11 @@ impl SwapDetail {
         l2_claimer_address: Option<Address>,
         list: &mut SwapList,
     ) {
-        let accumulator = match app.node.get_tip_accumulator() {
-            Ok(acc) => acc,
-            Err(err) => {
-                self.claim_error =
-                    Some(format!("Failed to get accumulator: {err:#}"));
-                return;
-            }
-        };
-
-        let rotxn = match app.node.env().read_txn() {
-            Ok(txn) => txn,
-            Err(err) => {
-                self.claim_error =
-                    Some(format!("Failed to get read transaction: {err:#}"));
-                return;
-            }
-        };
-
-        let swap = match app.node.state().get_swap(&rotxn, swap_id) {
-            Ok(Some(swap)) => swap,
-            Ok(None) => {
-                self.claim_error = Some("Swap not found".into());
-                return;
-            }
-            Err(err) => {
-                self.claim_error = Some(format!("Failed to get swap: {err:#}"));
-                return;
-            }
-        };
-
-        let all_utxos = match app.node.get_all_utxos() {
-            Ok(utxos) => utxos,
-            Err(err) => {
-                self.claim_error =
-                    Some(format!("Failed to get UTXOs: {err:#}"));
-                return;
-            }
-        };
-
-        let mut locked_outputs = Vec::new();
-        for (outpoint, output) in all_utxos {
-            if let coinshift::types::OutputContent::SwapPending {
-                swap_id: locked_swap_id,
-                ..
-            } = &output.content
-                && *locked_swap_id == swap_id.0
-            {
-                locked_outputs.push((outpoint, output));
-            }
-        }
-
-        if locked_outputs.is_empty() {
-            self.claim_error = Some("No locked outputs found for swap".into());
-            return;
-        }
-
-        let locked_utxos: HashMap<_, _> =
-            locked_outputs.iter().cloned().collect();
-        if let Err(err) = app.wallet.put_utxos(
-            &HashMap::new(),
-            &HashMap::new(),
-            &locked_utxos,
-        ) {
-            self.claim_error = Some(format!(
-                "Failed to add locked outputs to wallet: {err:#}"
-            ));
-            return;
-        }
-
-        let height = app
-            .node
-            .state()
-            .try_get_height(&rotxn)
-            .ok()
-            .flatten()
-            .map_or(0, |height| height + 1);
-        let recipient = app
-            .node
-            .state()
-            .entitled_claimer_at(&rotxn, &swap, height)
-            .ok()
-            .flatten();
-
-        let recipient = match recipient {
-            Some(addr) => addr,
-            None => {
-                self.claim_error = Some(
-                    "Open swap has no live reservation — accept it first (before paying on L1)"
-                        .into(),
-                );
-                return;
-            }
-        };
-        if let Some(requested) = l2_claimer_address
-            && requested != recipient
+        let tx = match app.build_swap_claim(*swap_id, l2_claimer_address, None)
         {
-            self.claim_error =
-                Some(format!("Swap is reserved for {recipient}"));
-            return;
-        }
-
-        let l2_claimer_for_tx =
-            swap.l2_recipient.is_none().then_some(recipient);
-        let tx = match app.wallet.create_swap_claim_tx(
-            &accumulator,
-            *swap_id,
-            recipient,
-            locked_outputs,
-            l2_claimer_for_tx,
-        ) {
             Ok(tx) => tx,
             Err(err) => {
+                let err = anyhow::Error::from(err);
                 self.claim_error =
                     Some(format!("Failed to create claim tx: {err:#}"));
                 return;
@@ -791,9 +682,6 @@ impl SwapDetail {
             let txid_hex = self.l1_txid_input.clone();
             let txid_for_rpc = SwapTxId::from_hex(&txid_hex)
                 .map(|t| t.to_hex())
-                .or_else(|_| {
-                    SwapTxId::from_hex_rpc(&txid_hex).map(|t| t.to_hex())
-                })
                 .unwrap_or(txid_hex);
 
             let client = ParentChainRpcClient::new(rpc_config);

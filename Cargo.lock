@@ -1270,6 +1270,7 @@ dependencies = [
  "libtest-mimic",
  "rcgen",
  "reserve-port",
+ "serde",
  "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",

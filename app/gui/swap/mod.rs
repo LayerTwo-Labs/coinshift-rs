@@ -1,3 +1,4 @@
+use coinshift::types::ParentChainType;
 use eframe::egui;
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -30,9 +31,9 @@ pub struct Swap {
 }
 
 impl Swap {
-    pub fn new(app: Option<&App>) -> Self {
+    pub fn new(app: Option<&App>, parent_chain: ParentChainType) -> Self {
         Self {
-            create: CreateSwap::default(),
+            create: CreateSwap::new(parent_chain),
             list: SwapList::new(app),
             detail: SwapDetail::default(),
             tab: Tab::default(),
