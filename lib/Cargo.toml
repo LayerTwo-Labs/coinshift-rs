@@ -15,14 +15,12 @@ tonic-prost-build = { workspace = true }
 [dependencies]
 async-lock = { workspace = true }
 bincode = { workspace = true }
-bip32ish = { workspace = true }
 bitcoin = { workspace = true }
 blake3 = { workspace = true }
 borsh = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 const-hex = { workspace = true }
-curve25519-dalek = { workspace = true, features = ["group"] }
 educe = { workspace = true, features = ["Clone", "Debug"] }
 error-fatality = { workspace = true }
 fallible-iterator = { workspace = true }
