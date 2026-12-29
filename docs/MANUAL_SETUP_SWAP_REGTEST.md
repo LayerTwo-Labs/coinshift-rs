@@ -1,20 +1,17 @@
-## Manual setup (regtest mainchain + regtest parentchain for swaps)
+## Manual setup (regtest mainchain and swaps)
 
 This file is a **copy/paste** guide for bringing up:
-- a **regtest mainchain** (where the sidechain is activated via BIP300)
-- a **regtest parentchain** (for swap transactions - Bob sends coins here)
+- a **regtest mainchain** (it activates the sidechain via BIP300, and Bob pays the swap on it)
 - the **bip300301 enforcer** (connected to the mainchain regtest node via RPC/ZMQ)
 - a complete **Alice & Bob swap flow** demonstrating L2 → L1 swaps
 
 **End Goal**: After completing this guide:
-- **Alice** will have parentchain coins (received from Bob's swap payment)
+- **Alice** will have mainchain coins (received from Bob's swap payment)
 - **Bob** will have sidechain coins (claimed from Alice's swap offer)
 
 Notes:
 - This guide uses **descriptor wallets only**.
-- Both chains use regtest for easy local testing.
-- The mainchain is used for deposits/withdrawals (BIP300 operations).
-- The parentchain is used for swap transactions (coinshift operations).
+- Deposits, withdrawals and swap payments all go on the mainchain. A node cannot check a swap payment on another chain.
 
 ---
 
@@ -35,12 +32,6 @@ export MAINCHAIN_P2P_PORT="38333"
 export MAINCHAIN_DATADIR="/Users/rob/projects/layertwolabs/coinshift-mainchain-data"
 export MAINCHAIN_WALLET="mainchainwallet"
 
-# Parentchain regtest (for swap transactions)
-export PARENTCHAIN_RPC_PORT="18444"
-export PARENTCHAIN_P2P_PORT="38334"
-export PARENTCHAIN_DATADIR="/Users/rob/projects/layertwolabs/coinshift-parentchain-data"
-export PARENTCHAIN_WALLET="parentchainwallet"
-
 # Enforcer
 export ENFORCER_GRPC_PORT="50051"
 export ENFORCER_GRPC_ADDR="127.0.0.1:$ENFORCER_GRPC_PORT"
@@ -54,17 +45,17 @@ export ZMQ_RAWBLOCK="tcp://127.0.0.1:29003"
 export ZMQ_RAWTX="tcp://127.0.0.1:29004"
 ```
 
-Create the datadirs:
+Create the datadir:
 
 ```bash
-mkdir -p "$MAINCHAIN_DATADIR" "$PARENTCHAIN_DATADIR"
+mkdir -p "$MAINCHAIN_DATADIR"
 ```
 
 ---
 
 ### 1) Start mainchain regtest (for sidechain activation)
 
-This is the regtest chain where the sidechain will be activated via BIP300. It handles deposits and withdrawals.
+This is the regtest chain where the sidechain will be activated via BIP300. It handles deposits, withdrawals and swap payments.
 
 ```bash
 # Stop an already-running mainchain node (ignore errors if it's not running)
@@ -130,70 +121,7 @@ ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
 
 ---
 
-### 4) Start parentchain regtest (for swap transactions)
-
-This is a separate regtest chain used for swap transactions. Bob will send coins here, and Alice will receive them.
-
-```bash
-# Stop an already-running parentchain node (ignore errors if it's not running)
-"$BITCOIN_CLI" -regtest \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  stop || true
-
-"$BITCOIND" -regtest \
-  -fallbackfee=0.0002 \
-  -rpcuser="$RPC_USER" \
-  -rpcpassword="$RPC_PASSWORD" \
-  -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -server -txindex -rest \
-  -listen -port="$PARENTCHAIN_P2P_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -daemon
-```
-
-Wait until RPC is ready:
-
-```bash
-"$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  getblockchaininfo
-```
-
----
-
-### 5) Create descriptor wallet (parentchain)
-
-```bash
-"$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  createwallet "$PARENTCHAIN_WALLET" || true
-```
-
----
-
-### 6) Mine initial blocks on parentchain
-
-Mine 101 blocks to mature coinbase:
-
-```bash
-ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
-  getnewaddress)
-
-"$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  generatetoaddress 101 "$ADDR"
-```
-
----
-
-### 7) Start the enforcer (for mainchain)
+### 4) Start the enforcer (for mainchain)
 
 This assumes **mainchain is running** (step 1). The enforcer connects to the mainchain node via RPC and ZMQ.
 
@@ -210,7 +138,7 @@ This assumes **mainchain is running** (step 1). The enforcer connects to the mai
 
 ---
 
-### 8) Create the sidechain proposal (gRPC)
+### 5) Create the sidechain proposal (gRPC)
 
 Submit the proposal payload in `docs/create_sidechain_proposal.json` to the enforcer's gRPC server.
 
@@ -237,7 +165,7 @@ grpcurl -plaintext -d @ "$ENFORCER_GRPC_ADDR" \
 
 ---
 
-### 9) Activate the sidechain
+### 6) Activate the sidechain
 
 After the proposal is submitted, you need to activate the sidechain. This typically involves:
 1. Waiting for the proposal to be included in a block
@@ -247,43 +175,43 @@ Check the enforcer logs or use the gRPC API to check proposal status.
 
 ---
 
-### 9b) Configure parentchain RPC in coinshift app
+### 6b) Configure the mainchain RPC in coinshift app
 
-**Important**: The coinshift app needs to know how to connect to the parentchain regtest node to monitor swap transactions. You need to configure the RPC settings for `ParentChainType::Regtest` in the coinshift app.
+**Important**: The coinshift app needs to know how to connect to the mainchain regtest node to monitor swap transactions. You need to configure the RPC settings for `ParentChainType::Regtest` in the coinshift app.
 
-This is typically done via the app's GUI (L1 Config section) or via configuration file. The RPC URL should point to the parentchain regtest node:
+This is typically done via the app's GUI (L1 Config section) or via configuration file. The RPC URL should point to the mainchain regtest node:
 
-- **RPC URL**: `http://127.0.0.1:$PARENTCHAIN_RPC_PORT`
+- **RPC URL**: `http://127.0.0.1:$MAINCHAIN_RPC_PORT`
 - **RPC User**: `$RPC_USER`
 - **RPC Password**: `$RPC_PASSWORD`
 - **Parent Chain**: `Regtest`
 
-**Note**: The system uses this RPC configuration to query the parentchain for transactions matching pending swaps when processing 2WPD.
+**Note**: The system uses this RPC configuration to query the mainchain for transactions matching pending swaps when processing 2WPD.
 
-#### 9c) Start the Coinshift Sidechain Node
+#### 6c) Start the Coinshift Sidechain Node
 
-After configuring the parentchain RPC, start the coinshift node (sidechain app). If you've built the Rust binary, run:
+After configuring the mainchain RPC, start the coinshift node (sidechain app). If you've built the Rust binary, run:
 
 ```bash
 ./target/release/coinshift --network regtest
 ```
 
-Or, if using a different build path/location, substitute accordingly. The node will listen for swaps and process 2WPD data for the parentchain you configured in the previous step.
+Or, if using a different build path/location, substitute accordingly. The node will listen for swaps and process 2WPD data for the mainchain you configured in the previous step.
 
-You should see logs indicating connection to both mainchain and parentchain regtest nodes, and readiness for swaps.
+You should see logs indicating connection to both mainchain and mainchain regtest nodes, and readiness for swaps.
 
 
 
 ---
 
-### 10) Alice & Bob Swap Flow
+### 7) Alice & Bob Swap Flow
 
 This section demonstrates the complete swap flow where:
-- **Alice** has L2 coins and wants parentchain coins
-- **Bob** has parentchain coins and wants L2 coins
-- After the swap: Alice has parentchain coins, Bob has sidechain coins
+- **Alice** has L2 coins and wants mainchain coins
+- **Bob** has mainchain coins and wants L2 coins
+- After the swap: Alice has mainchain coins, Bob has sidechain coins
 
-#### 10a) Alice deposits to mainchain (gets L2 coins)
+#### 7a) Alice deposits to mainchain (gets L2 coins)
 
 Alice needs to deposit mainchain coins to get L2 coins. First, get Alice's deposit address from the sidechain node via RPC, then create a deposit transaction.
 
@@ -358,19 +286,19 @@ curl -X POST "$COINSHIFT_RPC_URL" \
   }"
 ```
 
-#### 10b) Alice creates a swap offer
+#### 7b) Alice creates a swap offer
 
-Alice creates a swap offering L2 coins in exchange for parentchain coins. She generates a parentchain address where she wants to receive the coins.
+Alice creates a swap offering L2 coins in exchange for mainchain coins. She generates a mainchain address where she wants to receive the coins.
 
 ```bash
-# Get Alice's parentchain address (where she wants to receive swap payment)
-ALICE_PARENTCHAIN_ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
+# Get Alice's mainchain address (where she wants to receive swap payment)
+ALICE_L1_ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
   getnewaddress)
 
-echo "Alice's parentchain address (for receiving swap payment): $ALICE_PARENTCHAIN_ADDR"
+echo "Alice's mainchain address (for receiving swap payment): $ALICE_L1_ADDR"
 ```
 
 **Create the swap via coinshift app RPC**:
@@ -399,7 +327,7 @@ curl -X POST "$COINSHIFT_RPC_URL" \
     \"method\": \"create_swap\",
     \"params\": {
       \"parent_chain\": \"Regtest\",
-      \"l1_recipient_address\": \"$ALICE_PARENTCHAIN_ADDR\",
+      \"l1_recipient_address\": \"$ALICE_L1_ADDR\",
       \"l1_amount_sats\": $SWAP_L1_AMOUNT_SATS,
       \"l2_recipient\": null,
       \"l2_amount_sats\": $SWAP_L2_AMOUNT_SATS,
@@ -453,50 +381,69 @@ curl -X POST "$COINSHIFT_RPC_URL" \
 
 **After this step**: Alice's swap is created and L2 coins are locked in the swap. The swap state should be `Pending`.
 
-#### 10c) Bob sends parentchain coins to Alice
+#### 7c) Bob sends mainchain coins to Alice
 
-Bob sends parentchain coins to Alice's parentchain address to fill the swap.
+Bob sends mainchain coins to Alice's mainchain address to fill the swap.
 
 ```bash
-# Get Bob's parentchain address (for funding)
-BOB_PARENTCHAIN_ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
+# Get Bob's mainchain address (for funding)
+BOB_L1_ADDR=$("$BITCOIN_CLI" -regtest -rpcwait \
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
   getnewaddress)
 
 # Fund Bob's address first (if needed)
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
-  sendtoaddress "$BOB_PARENTCHAIN_ADDR" 1.0
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
+  sendtoaddress "$BOB_L1_ADDR" 1.0
 
 # Mine a block to confirm Bob's funding
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  generatetoaddress 1 "$BOB_PARENTCHAIN_ADDR"
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  generatetoaddress 1 "$BOB_L1_ADDR"
 
-# Bob sends coins to Alice's parentchain address
+# Bob gets a new L2 address from his coinshift app
+BOB_L2_ADDRESS=$(curl -s -X POST "$COINSHIFT_RPC_URL" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "id": 3, "method": "get_new_address", "params": []}' \
+  | jq -r '.result')
+
+# The payment must commit to the swap and to Bob's L2 address
+COMMITMENT=$(curl -s -X POST "$COINSHIFT_RPC_URL" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 3,
+    \"method\": \"l1_payment_commitment\",
+    \"params\": {
+      \"swap_id\": \"$SWAP_ID\",
+      \"l2_claimer_address\": \"$BOB_L2_ADDRESS\"
+    }
+  }" | jq -r '.result')
+
+# Bob sends coins to Alice's mainchain address, with the commitment
 # Adjust the amount to match the swap's l1_amount
 SWAP_L1_AMOUNT=0.05  # Example: 0.05 BTC (5000000 sats)
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
-  sendtoaddress "$ALICE_PARENTCHAIN_ADDR" "$SWAP_L1_AMOUNT"
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
+  send "[{\"$ALICE_L1_ADDR\": $SWAP_L1_AMOUNT}, {\"data\": \"$COMMITMENT\"}]"
 
 # Mine a block to confirm Bob's payment
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  generatetoaddress 1 "$BOB_PARENTCHAIN_ADDR"
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  generatetoaddress 1 "$BOB_L1_ADDR"
 ```
 
-**After this step**: Bob's transaction is confirmed on the parentchain. The system should detect this transaction when processing 2WPD.
+**After this step**: Bob's transaction is confirmed on the mainchain. The system should detect this transaction when processing 2WPD.
 
-#### 10d) Validate the swap transaction on parentchain
+#### 7d) Validate the swap transaction on mainchain
 
 Check that Bob's transaction exists and is confirmed:
 
@@ -504,20 +451,20 @@ Check that Bob's transaction exists and is confirmed:
 # Get the transaction details
 # First, find the transaction ID (you may need to list transactions or check the block)
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
   listtransactions "*" 100
 
-# Check Alice's balance on parentchain (should have received the swap payment)
+# Check Alice's balance on mainchain (should have received the swap payment)
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
-  getreceivedbyaddress "$ALICE_PARENTCHAIN_ADDR"
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
+  getreceivedbyaddress "$ALICE_L1_ADDR"
 ```
 
-#### 10e) Trigger 2WPD processing (to detect swap transaction)
+#### 7e) Trigger 2WPD processing (to detect swap transaction)
 
 The system processes coinshift transactions when the mainchain tip changes. Mine a block on the mainchain to trigger 2WPD processing:
 
@@ -528,7 +475,7 @@ The system processes coinshift transactions when the mainchain tip changes. Mine
   generatetoaddress 1 "$ALICE_MAINCHAIN_ADDR"
 ```
 
-**Note**: The sidechain node should detect Bob's parentchain transaction during 2WPD processing and update the swap state to `ReadyToClaim`.
+**Note**: The sidechain node should detect Bob's mainchain transaction during 2WPD processing and update the swap state to `ReadyToClaim`.
 
 **Wait a moment for processing, then check swap status**:
 ```bash
@@ -550,16 +497,11 @@ curl -X POST "$COINSHIFT_RPC_URL" \
 
 The swap state should now be `ReadyToClaim` (or `WaitingConfirmations` if more confirmations are needed).
 
-#### 10f) Bob claims the swap (gets L2 coins)
+#### 7f) Bob claims the swap (gets L2 coins)
 
 After the swap is detected and has sufficient confirmations, Bob can claim the L2 coins.
 
-**Get Bob's L2 address** (for open swaps, Bob provides his address when claiming):
-```bash
-# Bob gets a new L2 address from the coinshift app
-# This would typically be done via the app's RPC or GUI
-BOB_L2_ADDRESS="bob_l2_address_here"  # Replace with actual L2 address from coinshift app
-```
+The node gets the proof of Bob's payment from the configured mainchain node, so `claim_swap` needs no more input. The escrow goes to the L2 address in the commitment.
 
 **Claim the swap via coinshift app RPC**:
 ```bash
@@ -612,16 +554,16 @@ The swap state should now be `Completed`.
 
 **After this step**: Bob should have L2 coins, and the swap should be marked as `Completed`.
 
-#### 10g) Final validation
+#### 7g) Final validation
 
 Verify the final state:
 
-**Check Alice's parentchain balance** (should have received Bob's payment):
+**Check Alice's mainchain balance** (should have received Bob's payment):
 ```bash
 "$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
-  -rpcwallet="$PARENTCHAIN_WALLET" \
+  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
+  -datadir="$MAINCHAIN_DATADIR" \
+  -rpcwallet="$MAINCHAIN_WALLET" \
   getbalance
 ```
 
@@ -665,26 +607,20 @@ curl -X POST "$COINSHIFT_RPC_URL" \
 ```
 
 **Expected final state**:
-- ✅ Alice has parentchain coins (received from Bob)
+- ✅ Alice has mainchain coins (received from Bob)
 - ✅ Bob has sidechain coins (claimed from swap)
 - ✅ Swap is marked as `Completed`
 - ✅ Locked L2 outputs are released
 
 ---
 
-### 11) Stop everything
+### 8) Stop everything
 
 ```bash
 # Stop mainchain
 "$BITCOIN_CLI" -regtest -rpcwait \
   -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$MAINCHAIN_RPC_PORT" \
   -datadir="$MAINCHAIN_DATADIR" \
-  stop || true
-
-# Stop parentchain
-"$BITCOIN_CLI" -regtest -rpcwait \
-  -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASSWORD" -rpcport="$PARENTCHAIN_RPC_PORT" \
-  -datadir="$PARENTCHAIN_DATADIR" \
   stop || true
 
 # Stop enforcer (best-effort)
@@ -696,15 +632,12 @@ pkill -f "bip300301_enforcer" || true
 ## Summary
 
 This guide sets up:
-1. **Mainchain regtest**: Where the sidechain is activated (BIP300 operations)
-2. **Parentchain regtest**: Where swap transactions occur (coinshift operations)
-3. **Enforcer**: Connected to mainchain for sidechain management
-4. **Complete swap flow**: Alice deposits → creates swap → Bob fills → Bob claims
+1. **Mainchain regtest**: BIP300 operations and swap payments
+2. **Enforcer**: Connected to mainchain for sidechain management
+3. **Complete swap flow**: Alice deposits → creates swap → Bob fills → Bob claims
 
 **Key points**:
-- Mainchain handles deposits/withdrawals (BIP300)
-- Parentchain handles swap transactions (coinshift)
-- The system monitors the parentchain for swap transactions
-- Both chains are regtest for easy local testing
-- Final state: Alice has parentchain coins, Bob has sidechain coins
+- The mainchain handles deposits, withdrawals and swap payments
+- A swap payment has an `OP_RETURN` output that commits to the swap and to Bob's L2 address
+- Final state: Alice has mainchain coins, Bob has sidechain coins
 

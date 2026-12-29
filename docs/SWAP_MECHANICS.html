@@ -363,8 +363,9 @@
   <div class="meta">
     <span><b>source</b> lib/state/swap.rs</span>
     <span><b>see also</b> docs/COINSHIFT_HOW_IT_WORKS.md</span>
-    <span><b>status</b> pre-deployment</span>
+    <span><b>status</b> sections 1–6 are historical</span>
   </div>
+  <p class="standfirst">A <code>SwapClaim</code> carries an <code>L1PaymentProof</code>, and the L1 payment commits to the swap and to the claimer. Sections 1 to 6 describe the reservation design that came before the proof. <code>docs/COINSHIFT_HOW_IT_WORKS.md</code> gives the current rules.</p>
 </header>
 
 <nav class="toc" aria-label="Contents">
@@ -375,7 +376,7 @@
     <li><a href="#open">An open swap, reserved on-chain</a></li>
     <li><a href="#attack">The attack, and why it now fails</a></li>
     <li><a href="#ordering">Why reserving must come first</a></li>
-    <li><a href="#parent">What the parent chain still costs you</a></li>
+    <li><a href="#parent">The L1 payment</a></li>
     <li><a href="#state">Two lifetimes, two owners</a></li>
     <li><a href="#reference">Rules and code map</a></li>
   </ol>
@@ -660,51 +661,30 @@ sequenceDiagram
 </section>
 
 <section id="parent" class="col">
-  <span class="kicker">07 — The remaining trust</span>
-  <h2>What the parent chain still costs you</h2>
-  <p>One fact never crosses into block data: whether the L1 payment actually happened. Consensus has no view of the parent chain, so "was Bob's BCH really sent?" is checked only by <code>validate_swap_claim</code>, only in the mempool, and only on nodes that run that chain's RPC. Three consequences follow, and they are worth separating.</p>
-
-  <h3>Not a consensus problem</h3>
-  <p>A node with no BCH RPC validates and connects a block containing a BCH swap claim exactly like everyone else, because the consensus half skips the L1 checks by design. Not running a parent chain never forks you.</p>
-
-  <h3>It is a relay problem</h3>
-  <p>The mempool half still requires <code>swap.state == ReadyToClaim</code>, which only advances if you poll that chain — <code>query_and_update_swap</code> skips the lookup entirely when no RPC is configured, and the swap stays <code>Pending</code> forever. So that node rejects an honest claim from a peer, and <code>net_task.rs:1240</code> drops the peer on validation failure. Honest claims do not propagate through nodes that do not watch the chain, and relaying one costs you connections.</p>
-
-  <h3>It is an unenforceable check</h3>
-  <p>Worse than unwatched: the check is advisory even where somebody is watching. <code>update_swap_l1_txid</code> takes a txid and a confirmation count as arguments and never verifies them against the parent chain — the integration tests fill swaps with <code>"11"</code> repeated 32 times. That RPC is a defect in its own right and should verify or go away. But removing it would not close anything, because a miner never has to pass through it: block validation does not look at L1 at all, so any claim satisfying the consensus rules can simply be mined.</p>
-  <p>Honest nodes would never have relayed that claim. But relaying is not required to mine, and nothing about block validity depends on it. Follow that through and the shape of the residual risk is clear:</p>
-  <ul>
-    <li><strong>Open swaps.</strong> A miner reserves the swap — public, costs a fee, takes a block — then claims without ever paying on L1.</li>
-    <li><strong>Pre-specified swaps.</strong> The named recipient is already the entitled claimer, so a miner who <em>is</em> that recipient claims without paying.</li>
-  </ul>
-  <p>In both cases the maker loses the escrow. The reservation machinery does its job — it decides <em>who</em> may be paid, and that part is now enforced by every node — but nothing in block validation asks whether the other leg of the trade ever happened. The L1 leg is secured by whoever is watching and by the cost of misbehaving, not by consensus.</p>
-  <p>Closing it means proving the parent-chain payment <em>to</em> consensus: per-chain header sync, proof-of-work validation, and a merkle proof of the payment inside a parent-chain block, carried by the claim. That is a substantial project, and it is the honest price of the word "trustless" for the L1 leg.</p>
+  <span class="kicker">07 — The parent chain</span>
+  <h2>The L1 payment</h2>
+  <p>A claim proves its L1 payment with the merkle block and the raw transaction. Every node checks the proof with the mainchain headers that it holds, and counts the confirmations from the <code>prev_main_hash</code> of the L2 header. A node needs no parent-chain RPC to validate a claim.</p>
+  <p>The payment has an <code>OP_RETURN</code> output with <code>"CSFT"</code>, the swap id and the L2 address of the claimer. The escrow goes to that address.</p>
+  <p>Nodes hold headers only for the mainchain of the sidechain, so a swap can target no other chain.</p>
 
   <div class="table-wrap">
     <table>
       <thead>
-        <tr><th>Parent chain</th><th>Ticker</th><th>Confirmations</th><th>Accept window</th><th>Preset config shipped</th></tr>
+        <tr><th>Network</th><th>Parent chain</th><th>Ticker</th><th>Confirmations</th><th>Accept window</th></tr>
       </thead>
       <tbody>
-        <tr><td>Bitcoin</td><td><code>BTC</code></td><td>6</td><td>144 blocks</td><td class="no">none</td></tr>
-        <tr><td>Bitcoin Cash</td><td><code>BCH</code></td><td>3</td><td>72 blocks</td><td class="yes">testnet4</td></tr>
-        <tr><td>Litecoin</td><td><code>LTC</code></td><td>3</td><td>72 blocks</td><td class="no">none</td></tr>
-        <tr><td>Bitcoin Signet</td><td><code>sBTC</code></td><td>3</td><td>72 blocks</td><td class="yes">localhost:38332</td></tr>
-        <tr><td>Bitcoin Regtest</td><td><code>rBTC</code></td><td>3</td><td>20 blocks</td><td class="no">none</td></tr>
+        <tr><td>Betanet</td><td>Bitcoin</td><td><code>BTC</code></td><td>6</td><td>144 blocks</td></tr>
+        <tr><td>Signet</td><td>Bitcoin Signet</td><td><code>sBTC</code></td><td>3</td><td>72 blocks</td></tr>
+        <tr><td>Regtest</td><td>Bitcoin Regtest</td><td><code>rBTC</code></td><td>3</td><td>20 blocks</td></tr>
       </tbody>
     </table>
-  </div>
-
-  <div class="note local">
-    <span class="label">Open question</span>
-    <p>All five are selectable today, and swaps can be created against any of them whether or not a single node is watching. <code>LTC</code> also resolves to <code>Network::Bitcoin</code> as an explicit placeholder, so its address handling is wrong regardless. A chain you do not intend to police is better removed from <code>ParentChainType</code> than left in it.</p>
   </div>
 </section>
 
 <section id="state" class="col">
   <span class="kicker">08 — State</span>
   <h2>Two lifetimes, two owners</h2>
-  <p>A swap carries two pieces of state that are easy to confuse and must never be merged. <code>SwapState</code> tracks what this node has observed about the L1 side; the reservation tracks what the chain says about entitlement.</p>
+  <p>A swap carries two pieces of state that are easy to confuse and must never be merged. <code>SwapState</code> tracks what this node has observed about the L1 side; the reservation tells other takers that a claimer intends to pay.</p>
 </section>
 
 <figure>
@@ -726,7 +706,7 @@ stateDiagram-v2
 </figure>
 
 <section class="col">
-  <p>The reservation has a much simpler life and a different owner. It is created by <code>connect</code> from a <code>SwapAccept</code>, cleared by <code>disconnect</code>, rebuilt by <code>reconstruct_swaps</code>, and expires by arithmetic rather than by a write — <code>entitled_claimer_at</code> compares the current height against <code>accepted_at_height + accept_expiration_blocks</code> each time it is asked. Nothing else may touch it; there is no RPC that writes a reservation.</p>
+  <p>The reservation has a much simpler life and a different owner. It is created by <code>connect</code> from a <code>SwapAccept</code>, cleared by <code>disconnect</code>, rebuilt by <code>reconstruct_swaps</code>, and expires by arithmetic rather than by a write, at <code>accepted_at_height + accept_expiration_blocks</code>. Nothing else may touch it; there is no RPC that writes a reservation.</p>
 
   <div class="note">
     <span class="label">Why it lives in its own table</span>
@@ -748,10 +728,11 @@ stateDiagram-v2
         <tr><td rowspan="3"><code>SwapAccept</code></td><td>The swap exists, is open (<code>l2_recipient</code> is <code>None</code>), and has not expired</td></tr>
         <tr><td>It is unreserved, or its reservation has lapsed — first accept wins while one is live</td></tr>
         <tr><td>The transaction spends an input owned by <code>l2_claimer_address</code></td></tr>
-        <tr><td rowspan="3"><code>SwapClaim</code></td><td>Spends at least one output locked to this swap, and none locked to another</td></tr>
-        <tr><td>The full <code>l2_amount</code> reaches the entitled claimer at this height</td></tr>
-        <tr><td>Any <code>l2_claimer_address</code> the claim carries agrees with the reservation rather than overriding it</td></tr>
-        <tr><td><code>SwapCreate</code></td><td>Swap id matches the computed id, the swap is new, and the <code>SwapPending</code> outputs escrow the declared <code>l2_amount</code></td></tr>
+        <tr><td rowspan="4"><code>SwapClaim</code></td><td>Spends at least one output locked to this swap, and none locked to another</td></tr>
+        <tr><td>Carries a proof of an L1 payment that has the necessary confirmations, pays the full <code>l1_amount</code> and commits to this swap</td></tr>
+        <tr><td>The full <code>l2_amount</code> reaches the claimer that the payment commits to</td></tr>
+        <tr><td>Any <code>l2_claimer_address</code> the claim carries is that claimer</td></tr>
+        <tr><td><code>SwapCreate</code></td><td>The parent chain is the sidechain's mainchain, the L1 address is valid on it, the swap id matches the computed id, the swap is new, and the <code>SwapPending</code> outputs escrow the declared <code>l2_amount</code></td></tr>
         <tr><td><code>Regular</code></td><td>Spends no output locked to any swap</td></tr>
       </tbody>
     </table>
@@ -766,7 +747,8 @@ stateDiagram-v2
       <tbody>
         <tr><td><code>lib/state/swap.rs</code></td><td>All four validators, and the dispatch in <code>validate_block_transaction</code></td></tr>
         <tr><td><code>lib/state/block.rs</code></td><td><code>connect</code> writes reservations and locks; <code>disconnect_tip</code> reverses both</td></tr>
-        <tr><td><code>lib/state/mod.rs</code></td><td>The <code>swap_reservations</code> database, <code>entitled_claimer_at</code>, mempool dispatch, reconstruction</td></tr>
+        <tr><td><code>lib/state/mod.rs</code></td><td>The <code>swap_reservations</code> database, mempool dispatch, reconstruction</td></tr>
+        <tr><td><code>lib/state/l1_proof.rs</code></td><td>The L1 payment proof and its checks</td></tr>
         <tr><td><code>lib/state/two_way_peg_data.rs</code></td><td><code>query_and_update_swap</code> — the parent-chain polling that drives <code>SwapState</code></td></tr>
         <tr><td><code>lib/types/swap.rs</code></td><td><code>SwapReservation</code>, <code>ParentChainType</code> and its windows</td></tr>
         <tr><td><code>lib/wallet.rs</code></td><td><code>create_swap_accept_tx</code> — coin selection restricted to the reserved address</td></tr>
@@ -780,7 +762,7 @@ stateDiagram-v2
     <li><code>list-swaps</code> — find an open swap and confirm it is unreserved.</li>
     <li><code>accept-swap --swap-id …</code> — reserve it, and wait for the transaction to be mined.</li>
     <li><code>get-swap-status --swap-id …</code> — confirm the reservation names your address. <strong>Do not skip this.</strong></li>
-    <li>Pay <code>l1_amount</code> on the parent chain, within the acceptance window.</li>
+    <li><code>l1-payment-commitment --swap-id … --l2-claimer-address …</code> — get the <code>OP_RETURN</code> data. Pay <code>l1_amount</code> on the mainchain with that output.</li>
     <li><code>claim-swap --swap-id …</code> once confirmations are reached.</li>
   </ol>
 </section>
