@@ -39,6 +39,7 @@ mod two_way_peg_data;
 
 pub use error::Error;
 use rollback::RollBack;
+pub use swap::accepted_or_cancelled_swap;
 
 /// Gap (in sidechain blocks) between an unsuccessful withdrawal bundle
 /// (one that failed, or a stale pending bundle that was dropped without

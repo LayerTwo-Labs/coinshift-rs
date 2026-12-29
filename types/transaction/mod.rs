@@ -86,6 +86,11 @@ pub enum TxData {
         /// spend an input owned by this address, which proves control of it.
         l2_claimer_address: Address,
     },
+    /// Cancel an open swap that nobody reserved. The transaction spends each
+    /// output locked to the swap, and the swap creator signs it.
+    ///
+    /// Must be appended last: borsh encodes the variant index.
+    SwapCancel { swap_id: [u8; 32] },
 }
 
 // Manual ToSchema implementation for TxData
