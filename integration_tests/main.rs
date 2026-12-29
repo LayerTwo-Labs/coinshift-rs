@@ -19,6 +19,7 @@ mod multi_node_verification;
 mod node_events;
 mod setup;
 mod spend_unconfirmed;
+mod swap_cancel;
 mod swap_creation;
 mod unknown_withdrawal;
 mod util;
