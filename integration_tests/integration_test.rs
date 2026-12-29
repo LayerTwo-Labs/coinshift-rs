@@ -19,6 +19,7 @@ use crate::{
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
+    l1_payment_detection::l1_payment_detection_trial,
     l1_rpc_dependency::l1_rpc_dependency_trial,
     l1_txid_uniqueness::l1_txid_uniqueness_trial,
     l1_verification_rpc_only::l1_verification_rpc_only_trial,
@@ -252,6 +253,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         l1_verification_rpc_only_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        l1_payment_detection_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),

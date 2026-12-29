@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -108,8 +107,6 @@ impl ReconnectBackoff {
 struct NetTaskContext {
     env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
-    /// L1 RPC config JSON (e.g. l1_rpc_configs.json), to check swap L1 txs
-    l1_rpc_config_path: Option<PathBuf>,
     mempool: MemPool,
     net: Net,
     state: State,
@@ -208,7 +205,6 @@ impl NetTask {
                 &ctxt.mempool,
                 &ctxt.state,
                 best_side_tip,
-                ctxt.l1_rpc_config_path.as_deref(),
             )
             .into_nested()?
             {
@@ -317,7 +313,6 @@ impl NetTask {
                 &ctxt.mempool,
                 &ctxt.state,
                 new_tip,
-                ctxt.l1_rpc_config_path.as_deref(),
             )
         })()
         .into_nested()?;
@@ -651,7 +646,6 @@ impl NetTaskHandle {
         runtime: &tokio::runtime::Runtime,
         env: sneed::Env<heed::WithoutTls>,
         archive: Archive,
-        l1_rpc_config_path: Option<PathBuf>,
         mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
         mempool: MemPool,
         net: Net,
@@ -666,7 +660,6 @@ impl NetTaskHandle {
         let ctxt = NetTaskContext {
             env,
             archive,
-            l1_rpc_config_path,
             mempool,
             net,
             state,

@@ -9,10 +9,7 @@ use serde_json::json;
 use std::{path::Path, time::Duration};
 use thiserror::Error;
 
-use crate::{
-    state::l1_proof::{self, L1PaymentProof},
-    types::{Address, ParentChainType, SwapId},
-};
+use crate::{state::l1_proof::L1PaymentProof, types::ParentChainType};
 
 /// Convert a Bitcoin Core-style RPC `vout.value` (BTC as `f64`) to satoshis.
 ///
@@ -35,6 +32,8 @@ pub fn btc_rpc_value_to_sats(value: f64) -> Option<u64> {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("Unable to decode L1 block")]
+    DecodeBlock(#[source] bitcoin::consensus::encode::Error),
     #[error("HTTP request error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("Invalid hex in response")]
@@ -97,19 +96,6 @@ pub struct ScriptPubKey {
     pub address: Option<String>,
     pub addresses: Option<Vec<String>>,
     pub hex: Option<String>,
-}
-
-impl TransactionInfo {
-    /// Swap and L2 claimer that the transaction commits to
-    pub fn swap_commitment(&self) -> Option<(SwapId, Address)> {
-        self.vout.iter().find_map(|vout| {
-            let script_bytes =
-                const_hex::decode(vout.script_pub_key.hex.as_ref()?).ok()?;
-            l1_proof::parse_commitment(bitcoin::Script::from_bytes(
-                &script_bytes,
-            ))
-        })
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,7 +200,7 @@ impl ParentChainRpcClient {
             }
         };
 
-        tracing::debug!(
+        tracing::trace!(
             url = %self.config.url,
             method = %method,
             status = %status,
@@ -312,43 +298,14 @@ impl ParentChainRpcClient {
         Ok(tx.confirmations)
     }
 
-    /// Get transactions for an address
-    /// Returns list of transaction IDs
-    pub fn list_transactions(
+    /// Get a block by its hash
+    pub fn get_block(
         &self,
-        address: &str,
-    ) -> Result<Vec<String>, Error> {
-        // Use listunspent to find transactions (works for most cases)
-        // For more comprehensive results, we'd need to use a block explorer API
-        // or maintain our own index
-        let unspent: Vec<serde_json::Value> =
-            self.call("listunspent", json!([0, 999999, [address]]))?;
-
-        let mut txids = std::collections::HashSet::new();
-        for utxo in unspent {
-            if let Some(txid) = utxo.get("txid").and_then(|v| v.as_str()) {
-                txids.insert(txid.to_string());
-            }
-        }
-
-        // Also try to get transactions from getreceivedbyaddress (if available)
-        // This is a fallback, but not all nodes support it
-        // Note: We don't use the result, but calling it may help populate the node's internal index
-        let _result: Result<f64, _> =
-            self.call("getreceivedbyaddress", json!([address, 0]));
-
-        Ok(txids.into_iter().collect())
-    }
-
-    /// Get current block height
-    pub fn get_block_height(&self) -> Result<u32, Error> {
-        let info: serde_json::Value =
-            self.call("getblockchaininfo", json!([]))?;
-        let blocks = info
-            .get("blocks")
-            .and_then(|v| v.as_u64())
-            .ok_or(Error::InvalidResponse)?;
-        Ok(blocks as u32)
+        block_hash: &bitcoin::BlockHash,
+    ) -> Result<bitcoin::Block, Error> {
+        let block: String = self.call("getblock", json!([block_hash, 0]))?;
+        bitcoin::consensus::deserialize(&const_hex::decode(block)?)
+            .map_err(Error::DecodeBlock)
     }
 
     /// Get the chain name from getblockchaininfo (e.g. "signet", "main", "regtest").
@@ -361,108 +318,6 @@ impl ParentChainRpcClient {
             .and_then(|v| v.as_str())
             .ok_or(Error::InvalidResponse)?;
         Ok(chain.to_lowercase())
-    }
-
-    /// Find transactions to an address matching a specific amount.
-    /// Returns (sender_address, tx_info).
-    /// Only includes transactions that are in a block (blockheight is Some).
-    pub fn find_transactions_by_address_and_amount(
-        &self,
-        address: &str,
-        amount_sats: u64,
-    ) -> Result<Vec<(String, TransactionInfo)>, Error> {
-        // Get all transactions for this address
-        let txids = self.list_transactions(address)?;
-        let mut matches = Vec::new();
-        let _current_height = self.get_block_height()?;
-
-        for txid in txids {
-            match self.get_transaction(&txid) {
-                Ok(tx) => {
-                    // Check if any output matches the address and amount
-                    for vout in &tx.vout {
-                        let Some(vout_value_sats) =
-                            btc_rpc_value_to_sats(vout.value)
-                        else {
-                            continue;
-                        };
-                        let matches_address = vout
-                            .script_pub_key
-                            .address
-                            .as_ref()
-                            .map(|addr| addr == address)
-                            .unwrap_or(false)
-                            || vout
-                                .script_pub_key
-                                .addresses
-                                .as_ref()
-                                .map(|addrs| {
-                                    addrs.contains(&address.to_string())
-                                })
-                                .unwrap_or(false);
-
-                        if matches_address && vout_value_sats == amount_sats {
-                            // Extract sender address from first input
-                            let sender_address = if let Some(vin) =
-                                tx.vin.first()
-                            {
-                                if let (Some(input_txid), Some(input_vout)) =
-                                    (&vin.txid, &vin.vout)
-                                {
-                                    // Get the input transaction to find sender
-                                    match self.get_transaction(input_txid) {
-                                        Ok(input_tx) => {
-                                            if let Some(input_vout_data) =
-                                                input_tx
-                                                    .vout
-                                                    .get(*input_vout as usize)
-                                            {
-                                                input_vout_data
-                                                    .script_pub_key
-                                                    .address
-                                                    .clone()
-                                                    .or_else(|| {
-                                                        input_vout_data
-                                                            .script_pub_key
-                                                            .addresses
-                                                            .as_ref()
-                                                            .and_then(|addrs| {
-                                                                addrs
-                                                                    .first()
-                                                                    .cloned()
-                                                            })
-                                                    })
-                                            } else {
-                                                None
-                                            }
-                                        }
-                                        Err(_) => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            let sender = sender_address
-                                .unwrap_or_else(|| "unknown".to_string());
-                            matches.push((sender, tx));
-                            break; // Found a match, no need to check other outputs
-                        }
-                    }
-                }
-                Err(Error::TransactionNotFound) => {
-                    // Transaction might have been spent, skip it
-                    continue;
-                }
-                Err(e) => {
-                    tracing::warn!("Error getting transaction {}: {}", txid, e);
-                    continue;
-                }
-            }
-        }
-
-        Ok(matches)
     }
 }
 

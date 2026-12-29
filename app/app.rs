@@ -8,7 +8,7 @@ use std::{
 
 use coinshift::{
     miner::{self, Miner},
-    node::{self, FatalErrorTx, Node},
+    node::{self, FatalErrorTx, L1PaymentSearch, Node},
     parent_chain_rpc::{self, ParentChainRpcClient},
     state,
     types::{
@@ -390,34 +390,63 @@ impl App {
         Ok(())
     }
 
-    async fn swap_confirmation_task(
+    /// Returns `true` if more L1 blocks remain to search
+    fn search_l1_payments(
+        node: &Node<MainchainTransport>,
+        l1_rpc_config_path: &Path,
+        search: &mut L1PaymentSearch,
+    ) -> Result<bool, Error> {
+        let Some(rpc_config) = parent_chain_rpc::load_rpc_config_from_path(
+            l1_rpc_config_path,
+            node.state().swap_parent_chain(),
+        ) else {
+            return Ok(false);
+        };
+        let more_blocks = node.search_l1_payments(search, rpc_config)?;
+        Ok(more_blocks)
+    }
+
+    async fn swap_l1_task(
         node: Arc<Node<MainchainTransport>>,
         l1_rpc_config_path: PathBuf,
     ) -> Result<(), Error> {
         const CHECK_INTERVAL: std::time::Duration =
             std::time::Duration::from_secs(10);
         let l1_rpc_config_path = Arc::new(l1_rpc_config_path);
+        let mut search = L1PaymentSearch::default();
+        let mut more_blocks = false;
         loop {
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            if !more_blocks {
+                tokio::time::sleep(CHECK_INTERVAL).await;
+            }
             let node = node.clone();
             let l1_rpc_config_path = l1_rpc_config_path.clone();
             // The L1 RPC client blocks
-            let () = tokio::task::spawn_blocking(move || {
-                Self::update_swap_confirmations(&node, &l1_rpc_config_path)
+            (search, more_blocks) = tokio::task::spawn_blocking(move || {
+                let () = Self::update_swap_confirmations(
+                    &node,
+                    &l1_rpc_config_path,
+                )?;
+                let more_blocks = Self::search_l1_payments(
+                    &node,
+                    &l1_rpc_config_path,
+                    &mut search,
+                )?;
+                Ok::<_, Error>((search, more_blocks))
             })
             .await
             .map_err(std::io::Error::other)??;
         }
     }
 
-    fn spawn_swap_confirmation_task(
+    fn spawn_swap_l1_task(
         node: Arc<Node<MainchainTransport>>,
         l1_rpc_config_path: PathBuf,
         fatal_error_tx: FatalErrorTx,
     ) -> JoinHandle<()> {
         spawn(node::supervise(
-            "Swap confirmations",
-            Self::swap_confirmation_task(node, l1_rpc_config_path),
+            "Swap L1 payments",
+            Self::swap_l1_task(node, l1_rpc_config_path),
             fatal_error_tx,
         ))
     }
@@ -637,7 +666,6 @@ impl App {
                 magic_bytes_override: config.network_magic_override,
                 network: config.network,
                 server_names: config.server_names,
-                l1_rpc_config_path: Some(l1_rpc_config_path.clone()),
             },
             cusf_mainchain,
             cusf_mainchain_block_producer,
@@ -660,7 +688,7 @@ impl App {
             spend_zero_conf_change,
             fatal_error_tx.clone(),
         );
-        let swap_task = Self::spawn_swap_confirmation_task(
+        let swap_task = Self::spawn_swap_l1_task(
             node.clone(),
             l1_rpc_config_path,
             fatal_error_tx,

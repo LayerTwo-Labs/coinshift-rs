@@ -30,7 +30,8 @@ The parent chain integration uses a modular architecture with several key compon
 ├─────────────────────────────────────────────────────────────────┤
 │  lib/parent_chain_rpc.rs  │  Generic RPC client for all chains  │
 │  lib/types/swap.rs        │  ParentChainType enum & helpers     │
-│  lib/state/two_way_peg_data.rs │  Swap processing logic        │
+│  lib/state/swap.rs        │  Swap processing logic              │
+│  lib/node/l1_payment_search.rs │  Search for L1 payments        │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -63,13 +64,7 @@ To be supported as a parent chain, a blockchain must implement these Bitcoin Cor
 | `getblockchaininfo` | Get current block height and chain info |
 | `getrawtransaction` | Fetch transaction details by txid |
 | `getrawtransaction` (raw) and `gettxoutproof` | Build the proof of an L1 payment |
-| `listunspent` | List UTXOs for an address |
-
-### Optional Methods
-
-| Method | Purpose |
-|--------|---------|
-| `getreceivedbyaddress` | Alternative transaction discovery |
+| `getblock` (raw) | Find the payments of pending swaps |
 
 ### Response Format
 
@@ -208,9 +203,9 @@ curl -u user:password --data-binary \
   -H 'content-type: application/json' \
   http://localhost:PORT/
 
-# Test listunspent (replace ADDRESS with a real address)
+# Test getblock (replace BLOCK_HASH with a real block hash)
 curl -u user:password --data-binary \
-  '{"jsonrpc":"2.0","id":1,"method":"listunspent","params":[0, 999999, ["ADDRESS"]]}' \
+  '{"jsonrpc":"2.0","id":1,"method":"getblock","params":["BLOCK_HASH", 0]}' \
   -H 'content-type: application/json' \
   http://localhost:PORT/
 ```

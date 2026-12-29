@@ -39,7 +39,6 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
                 network: Network::Regtest,
                 add_peers: HashSet::new(),
                 server_names: HashSet::new(),
-                l1_rpc_config_path: None,
             },
             ValidatorClient::new(channel),
             None,
@@ -124,7 +123,6 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
             mempool: node.mempool.clone(),
             net: node.net.clone(),
             state: node.state.clone(),
-            l1_rpc_config_path: None,
         };
         for _ in 0..2 {
             NetTask::handle_mainchain_block_event(

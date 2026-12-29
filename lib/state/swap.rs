@@ -6,7 +6,6 @@ use fallible_iterator::FallibleIterator as _;
 use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
-    parent_chain_rpc::{ParentChainRpcClient, RpcConfig},
     state::{Error, State, SwapDiagnostic, l1_proof},
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
@@ -719,338 +718,64 @@ pub(in crate::state) fn disconnect_block_transaction(
     Ok(())
 }
 
-/// Process coinshift transactions - update swap states based on L1 transactions
-/// This should be called when connecting 2WPD to check for L1 transactions
-/// that match pending swaps.
-///
-/// Flow:
-/// 1. Get all pending swaps
-/// 2. For each swap, query swap.parent_chain for transactions
-/// 3. Match transactions by: l1_recipient_address, l1_amount and the swap
-///    commitment
-/// 4. Update swap state based on found transactions and confirmations
-///
-/// The result is local to this node: it tells the user when to claim. A
-/// `SwapClaim` carries its own proof of the L1 payment.
-///
-/// Query L1 blockchain for matching transactions and update swap.
-///
-/// `block_hash` and `block_height` are the sidechain block where this
-/// validation occurs.
-///
-/// Enforces L1 transaction uniqueness: the same (parent_chain, l1_txid) must
-/// not be associated with more than one swap. Uses `get_swap_by_l1_txid` before
-/// accepting a new L1 tx.
-#[allow(clippy::too_many_arguments)]
-fn query_and_update_swap(
-    state: &State,
-    rwtxn: &mut RwTxn,
-    rpc_config: &RpcConfig,
-    swap: &mut Swap,
-    block_hash: BlockHash,
-    block_height: u32,
-) -> Result<bool, Error> {
-    let client = ParentChainRpcClient::new(rpc_config.clone());
-    let amount_sats = swap.l1_amount.to_sat();
-
-    // Find transactions matching address and amount
-    let matches = client.find_transactions_by_address_and_amount(
-        &swap.l1_recipient_address,
-        amount_sats,
-    )?;
-
-    if matches.is_empty() {
-        return Ok(false);
-    }
-
-    // Only accept transactions that are confirmed, not older than the chain's
-    // max L1 tx age, and that a claim of this swap can prove
-    let max_age = swap.parent_chain.max_l1_tx_age_blocks();
-    let matches: Vec<_> = matches
-        .into_iter()
-        .filter_map(|(sender_address, tx_info)| {
-            if tx_info.confirmations == 0 {
-                return None;
-            }
-            if tx_info.confirmations > max_age {
-                tracing::info!(
-                    swap_id = %swap.id,
-                    l1_txid = %tx_info.txid,
-                    confirmations = %tx_info.confirmations,
-                    max_age = %max_age,
-                    "Rejecting L1 tx: too old (confirmations exceed max_l1_tx_age_blocks)"
-                );
-                return None;
-            }
-            let (committed_swap_id, claimer) = tx_info.swap_commitment()?;
-            if committed_swap_id != swap.id
-                || swap.l2_recipient.is_some_and(|addr| addr != claimer)
-            {
-                return None;
-            }
-            Some((sender_address, tx_info, claimer))
-        })
-        .collect();
-    if matches.is_empty() {
-        tracing::debug!(
-            swap_id = %swap.id,
-            "No L1 match that is confirmed, recent, and commits to the swap"
-        );
-        return Ok(false);
-    }
-
-    // Use the first valid match (most recent transaction)
-    // In a production system, you might want to handle multiple matches differently
-    let (sender_address, tx_info, claimer) = &matches[0];
-
-    let l1_txid = SwapTxId::from_hex(&tx_info.txid)
-        .map_err(|_| crate::parent_chain_rpc::Error::InvalidResponse)?;
-
-    // Check if this is an update or new detection
-    let zero_hash32 = [0u8; 32];
-    let is_new = matches!(swap.l1_txid, SwapTxId::Hash32(h) if h == zero_hash32)
-        || matches!(swap.l1_txid, SwapTxId::Hash(ref v) if v.is_empty() || v.iter().all(|&b| b == 0));
-
-    if is_new {
-        // L1 transaction uniqueness: do not accept an L1 tx already used by another swap
-        if let Some(existing) =
-            state.get_swap_by_l1_txid(rwtxn, &swap.parent_chain, &l1_txid)?
-            && existing.id != swap.id
-        {
-            tracing::info!(
-                swap_id = %swap.id,
-                existing_swap_id = %existing.id,
-                l1_txid = %tx_info.txid,
-                "Rejecting L1 tx already associated with another swap"
-            );
-            return Ok(false);
-        }
-
-        // New L1 transaction detected
-        tracing::info!(
-            swap_id = %swap.id,
-            l1_txid = %tx_info.txid,
-            confirmations = %tx_info.confirmations,
-            sender = %sender_address,
-            is_open_swap = %swap.l2_recipient.is_none(),
-            "Detected new L1 transaction for swap"
-        );
-
-        swap.update_l1_txid(l1_txid);
-        swap.set_l2_claimer_address(*claimer);
-
-        // Save the sidechain block reference where this validation occurred
-        swap.set_l1_txid_validation_block(block_hash, block_height);
-
-        // Update state based on confirmations
-        if tx_info.confirmations >= swap.required_confirmations {
-            swap.state = SwapState::ReadyToClaim;
-        } else {
-            swap.state = SwapState::WaitingConfirmations(
-                tx_info.confirmations,
-                swap.required_confirmations,
-            );
-        }
-
-        Ok(true)
-    } else {
-        // Update confirmations for existing transaction
-        let current_confirmations = match swap.state {
-            SwapState::WaitingConfirmations(current, _) => current,
-            _ => 0,
-        };
-
-        if tx_info.confirmations > current_confirmations {
-            tracing::debug!(
-                swap_id = %swap.id,
-                old_confirmations = %current_confirmations,
-                new_confirmations = %tx_info.confirmations,
-                "Updating swap confirmations"
-            );
-
-            if tx_info.confirmations >= swap.required_confirmations {
-                swap.state = SwapState::ReadyToClaim;
-            } else {
-                swap.state = SwapState::WaitingConfirmations(
-                    tx_info.confirmations,
-                    swap.required_confirmations,
-                );
-            }
-
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-}
-
-fn process_coinshift_transactions(
+/// Cancel each swap that expires at `block_height`, and unlock its outputs.
+/// Expiry must not depend on the L1 progress in `Swap::state`, because that
+/// comes from the L1 node of this node.
+fn expire_swaps(
     state: &State,
     rwtxn: &mut RwTxn,
     block_height: u32,
-    block_hash: BlockHash,
-    rpc_config_getter: Option<&dyn Fn(ParentChainType) -> Option<RpcConfig>>,
 ) -> Result<(), Error> {
-    tracing::debug!(%block_height, "Starting to scan enforcer for coinshift transactions");
-
-    // Get all pending swaps
-    let swaps = state.load_all_swaps(rwtxn)?;
-    let total_swaps_count = swaps.len();
-    tracing::debug!(
-        %block_height,
-        swap_count = total_swaps_count,
-        "Loaded swaps from state, scanning enforcer for matching transactions"
-    );
-
-    let mut pending_swaps_count = 0;
-    let mut expired_swaps_count = 0;
-    let mut scanned_swaps_count = 0;
-
     // Reversal data for any swaps expired at this height, so a 2WPD disconnect
     // can restore each swap's pre-expiry state and re-lock its outputs.
     let mut expired_swap_reversals: Vec<(SwapId, SwapState, Vec<OutPoint>)> =
         Vec::new();
 
-    for mut swap in swaps {
+    for mut swap in state.load_all_swaps(rwtxn)? {
         match swap.state {
             SwapState::Pending
             | SwapState::WaitingConfirmations(..)
             | SwapState::ReadyToClaim => {}
             SwapState::Completed | SwapState::Cancelled => continue,
         }
-
-        pending_swaps_count += 1;
-        let l1_amount_str =
-            swap.l1_amount.to_string_in(bitcoin::Denomination::Bitcoin);
-        let l1_amount_sats = swap.l1_amount.to_sat();
-        tracing::debug!(
-            swap_id = %swap.id,
-            parent_chain = ?swap.parent_chain,
-            l1_recipient_address = ?swap.l1_recipient_address,
-            l1_amount_btc = %l1_amount_str,
-            l1_amount_sats = %l1_amount_sats,
-            swap_state = ?swap.state,
-            "Checking swap for matching L1 transactions"
-        );
-
-        // Expiry unlocks outputs, so it must not depend on the L1 progress in
-        // `swap.state`, which comes from the RPC of this node.
-        if let Some(expires_at) = swap.expires_at_height
-            && block_height >= expires_at
-        {
-            // Unlock all outputs locked to this swap so the creator can spend them again
-            let previous_state = swap.state.clone();
-            let mut unlocked_outpoints: Vec<OutPoint> = Vec::new();
-            let locked_outputs: Vec<(OutPointKey, SwapId)> = state
-                .locked_swap_outputs
-                .iter(rwtxn)
-                .map_err(DbError::from)?
-                .map(|(key, sid)| Ok((key, sid)))
-                .collect()?;
-            for (outpoint_key, locked_swap_id) in locked_outputs {
-                if locked_swap_id == swap.id {
-                    let outpoint: OutPoint = outpoint_key.into();
-                    state.unlock_output_from_swap(rwtxn, &outpoint)?;
-                    unlocked_outpoints.push(outpoint);
-                }
-            }
-
-            tracing::info!(
-                swap_id = %swap.id,
-                block_height = %block_height,
-                expires_at = %expires_at,
-                unlocked_outputs = %unlocked_outpoints.len(),
-                "Swap expired, unlocking outputs and marking as cancelled"
-            );
-            swap.state = SwapState::Cancelled;
-            state.save_swap(rwtxn, &swap)?;
-            expired_swap_reversals.push((
-                swap.id,
-                previous_state,
-                unlocked_outpoints,
-            ));
-            expired_swaps_count += 1;
+        let Some(expires_at) = swap.expires_at_height else {
+            continue;
+        };
+        if block_height < expires_at {
             continue;
         }
 
-        if matches!(swap.state, SwapState::ReadyToClaim) {
-            continue;
-        }
-
-        let l1_amount_str =
-            swap.l1_amount.to_string_in(bitcoin::Denomination::Bitcoin);
-        let l1_amount_sats = swap.l1_amount.to_sat();
-        tracing::debug!(
-            swap_id = %swap.id,
-            parent_chain = ?swap.parent_chain,
-            l1_recipient_address = ?swap.l1_recipient_address,
-            l1_amount_btc = %l1_amount_str,
-            l1_amount_sats = %l1_amount_sats,
-            "Scanning enforcer on {:?} for transactions to {} with amount {} BTC",
-            swap.parent_chain,
-            swap.l1_recipient_address,
-            l1_amount_str
-        );
-
-        // Swap L1 presence and confirmation count rely on the configured RPC for
-        // the swap target chain (swap.parent_chain). If no RPC is configured here,
-        // we skip L1 lookup and the swap stays Pending until RPC is set or the user
-        // manually updates via update_swap_l1_txid.
-        // Query L1 blockchain for matching transactions if RPC config is available.
-        // URL is chosen by swap.parent_chain: we look up that chain in l1_rpc_configs.json.
-        // If no RPC config exists for this chain, we skip L1 lookup and the swap stays
-        // Pending until config is set or the user updates via update_swap_l1_txid.
-        let parent_chain_clone = swap.parent_chain;
-        if let Some(get_rpc_config) = rpc_config_getter
-            && let Some(rpc_config) = get_rpc_config(parent_chain_clone)
-        {
-            tracing::info!(
-                swap_id = %swap.id,
-                parent_chain = ?parent_chain_clone,
-                l1_recipient = %swap.l1_recipient_address,
-                l1_amount_sats = %swap.l1_amount.to_sat(),
-                url = %rpc_config.url,
-                "Querying L1 for swap"
-            );
-            match query_and_update_swap(
-                state,
-                rwtxn,
-                &rpc_config,
-                &mut swap,
-                block_hash,
-                block_height,
-            ) {
-                Ok(updated) => {
-                    if updated {
-                        tracing::info!(
-                            swap_id = %swap.id,
-                            l1_txid = ?swap.l1_txid,
-                            state = ?swap.state,
-                            "Updated swap with L1 transaction"
-                        );
-                        state.save_swap(rwtxn, &swap)?;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        swap_id = %swap.id,
-                        parent_chain = ?parent_chain_clone,
-                        l1_recipient = %swap.l1_recipient_address,
-                        url = %rpc_config.url,
-                        error = %e,
-                        "Failed to query L1 for swap; swap will stay pending until RPC succeeds or l1_txid is set manually"
-                    );
-                }
+        // Unlock all outputs locked to this swap so the creator can spend them again
+        let previous_state = swap.state.clone();
+        let mut unlocked_outpoints: Vec<OutPoint> = Vec::new();
+        let locked_outputs: Vec<(OutPointKey, SwapId)> = state
+            .locked_swap_outputs
+            .iter(rwtxn)
+            .map_err(DbError::from)?
+            .map(|(key, sid)| Ok((key, sid)))
+            .collect()?;
+        for (outpoint_key, locked_swap_id) in locked_outputs {
+            if locked_swap_id == swap.id {
+                let outpoint: OutPoint = outpoint_key.into();
+                state.unlock_output_from_swap(rwtxn, &outpoint)?;
+                unlocked_outpoints.push(outpoint);
             }
-        } else {
-            tracing::debug!(
-                swap_id = %swap.id,
-                parent_chain = ?parent_chain_clone,
-                "Skipping L1 lookup: no RPC config for this parent chain (swap stays Pending until config is set or l1_txid is set manually)"
-            );
         }
 
-        scanned_swaps_count += 1;
+        tracing::info!(
+            swap_id = %swap.id,
+            block_height = %block_height,
+            expires_at = %expires_at,
+            unlocked_outputs = %unlocked_outpoints.len(),
+            "Swap expired, unlocking outputs and marking as cancelled"
+        );
+        swap.state = SwapState::Cancelled;
+        state.save_swap(rwtxn, &swap)?;
+        expired_swap_reversals.push((
+            swap.id,
+            previous_state,
+            unlocked_outpoints,
+        ));
     }
 
     // Record the expiry reversal data so a 2WPD disconnect of this block can
@@ -1061,20 +786,10 @@ fn process_coinshift_transactions(
             .put(rwtxn, &block_height, &expired_swap_reversals)
             .map_err(DbError::from)?;
     }
-
-    tracing::debug!(
-        %block_height,
-        total_swaps = total_swaps_count,
-        pending_swaps = pending_swaps_count,
-        expired_swaps = expired_swaps_count,
-        scanned_swaps = scanned_swaps_count,
-        "Finished scanning enforcer for coinshift transactions"
-    );
-
     Ok(())
 }
 
-/// Reverse the swap expiries that `process_coinshift_transactions` applied at
+/// Reverse the swap expiries that `expire_swaps` applied at
 /// `block_height`: restore each swap's pre-expiry state and re-lock the
 /// outputs that were unlocked.
 fn disconnect_expired_swaps(
@@ -1107,25 +822,12 @@ fn disconnect_expired_swaps(
 }
 
 impl State {
-    /// Update swaps from the L1 chains and expire old swaps.
+    /// Expire old swaps.
     /// MUST be applied AFTER `connect_header`, and BEFORE withdrawal bundle
     /// construction.
-    pub fn connect_swaps(
-        &self,
-        rwtxn: &mut RwTxn,
-        rpc_config_getter: Option<
-            &dyn Fn(ParentChainType) -> Option<RpcConfig>,
-        >,
-    ) -> Result<(), Error> {
+    pub fn connect_swaps(&self, rwtxn: &mut RwTxn) -> Result<(), Error> {
         let block_height = self.try_get_height(rwtxn)?.ok_or(Error::NoTip)?;
-        let block_hash = self.try_get_tip(rwtxn)?.ok_or(Error::NoTip)?;
-        process_coinshift_transactions(
-            self,
-            rwtxn,
-            block_height,
-            block_hash,
-            rpc_config_getter,
-        )
+        expire_swaps(self, rwtxn, block_height)
     }
 
     /// Undo [`Self::connect_swaps`] for the tip.
@@ -2170,7 +1872,7 @@ impl State {
             )));
         }
 
-        // Only accept confirmed L1 transactions (consistent with query_and_update_swap)
+        // Only accept confirmed L1 transactions
         if confirmations == 0 {
             return Err(Error::InvalidTransaction(format!(
                 "Swap {}: L1 tx confirmations must be > 0 (got 0); only confirmed transactions are accepted",
@@ -3548,133 +3250,6 @@ mod tests {
         );
     }
 
-    /// Serve JSON-RPC responses for `respond(method)` on a local port
-    fn serve_l1_rpc(
-        respond: impl Fn(&str) -> serde_json::Value + Send + 'static,
-    ) -> anyhow::Result<RpcConfig> {
-        use std::io::{BufRead as _, Read as _, Write as _};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let serve = move || -> anyhow::Result<()> {
-            for stream in listener.incoming() {
-                let mut reader = std::io::BufReader::new(stream?);
-                let mut content_length = 0;
-                let mut line = String::new();
-                while reader.read_line(&mut line)? > 2 {
-                    if let Some(len) =
-                        line.to_lowercase().strip_prefix("content-length:")
-                    {
-                        content_length = len.trim().parse()?;
-                    }
-                    line.clear();
-                }
-                let mut body = vec![0; content_length];
-                reader.read_exact(&mut body)?;
-                let request: serde_json::Value = serde_json::from_slice(&body)?;
-                let method = request["method"].as_str().unwrap_or_default();
-                let response = serde_json::json!({ "result": respond(method) })
-                    .to_string();
-                write!(
-                    reader.get_mut(),
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{response}",
-                    response.len(),
-                )?;
-            }
-            Ok(())
-        };
-        std::thread::spawn(serve);
-        Ok(RpcConfig {
-            url,
-            user: String::new(),
-            password: String::new(),
-        })
-    }
-
-    /// Look for an L1 payment of `swap`, on an L1 node with one payment that
-    /// has the output `commitment`
-    fn detect_payment(
-        l2_recipient: Option<Address>,
-        commitment: Option<bitcoin::ScriptBuf>,
-    ) -> anyhow::Result<Swap> {
-        let SwapFixture {
-            _dir,
-            env,
-            state,
-            mut swap,
-            ..
-        } = swap_fixture(l2_recipient);
-        let mut vout = vec![serde_json::json!({
-            "value": swap.l1_amount.to_btc(),
-            "scriptPubKey": { "address": L1_RECIPIENT },
-        })];
-        if let Some(script) = commitment {
-            vout.push(serde_json::json!({
-                "value": 0.0,
-                "scriptPubKey": { "hex": const_hex::encode(script.as_bytes()) },
-            }));
-        }
-        let rpc_config = serve_l1_rpc(move |method| match method {
-            "listunspent" => serde_json::json!([{ "txid": L1_TXID }]),
-            "getblockchaininfo" => serde_json::json!({ "blocks": 122 }),
-            "getrawtransaction" => serde_json::json!({
-                "txid": L1_TXID,
-                "confirmations": 3,
-                "vout": vout,
-                "vin": [],
-            }),
-            _ => serde_json::Value::Null,
-        })?;
-        let mut rwtxn = env.write_txn()?;
-        let _: bool = query_and_update_swap(
-            &state,
-            &mut rwtxn,
-            &rpc_config,
-            &mut swap,
-            BlockHash([0; 32]),
-            7,
-        )?;
-        Ok(swap)
-    }
-
-    const L1_TXID: &str =
-        "27913e0cc735dbbcad1357df28503a071ca190ea325f115826fea214be5baace";
-
-    #[test]
-    fn detection_records_a_payment_that_commits_to_the_swap()
-    -> anyhow::Result<()> {
-        let claimer = Address([7; 20]);
-        let commitment =
-            l1_proof::commitment_script_for(&SwapId([8; 32]), &claimer);
-        let swap = detect_payment(None, Some(commitment))?;
-        assert_eq!(swap.state, SwapState::ReadyToClaim);
-        assert_eq!(swap.l1_txid.to_hex(), L1_TXID);
-        assert_eq!(swap.l2_claimer_address, Some(claimer));
-        Ok(())
-    }
-
-    #[test]
-    fn detection_ignores_a_payment_that_cannot_claim_the_swap()
-    -> anyhow::Result<()> {
-        let claimer = Address([7; 20]);
-        let recipient = Address([3; 20]);
-        let commit = |swap_id| {
-            Some(l1_proof::commitment_script_for(&SwapId(swap_id), &claimer))
-        };
-        for (l2_recipient, commitment) in [
-            (None, None),
-            (None, commit([99; 32])),
-            (Some(recipient), commit([8; 32])),
-        ] {
-            let swap = detect_payment(l2_recipient, commitment)?;
-            assert_eq!(swap.state, SwapState::Pending);
-            assert_eq!(swap.l1_txid, SwapTxId::Hash32([0; 32]));
-            assert_eq!(swap.l2_claimer_address, None);
-        }
-        Ok(())
-    }
-
     #[test]
     fn expiry_does_not_depend_on_the_local_l1_progress() -> anyhow::Result<()> {
         for swap_state in [
@@ -3688,21 +3263,12 @@ mod tests {
             let mut rwtxn = fx.env.write_txn()?;
             fx.state.save_swap(&mut rwtxn, &fx.swap)?;
 
-            let connect_height = |rwtxn: &mut RwTxn, height| {
-                process_coinshift_transactions(
-                    &fx.state,
-                    rwtxn,
-                    height,
-                    BlockHash([0; 32]),
-                    None,
-                )
-            };
-            let () = connect_height(&mut rwtxn, 49)?;
+            let () = expire_swaps(&fx.state, &mut rwtxn, 49)?;
             assert_eq!(
                 fx.state.is_output_locked_to_swap(&rwtxn, &fx.outpoint)?,
                 Some(fx.swap.id)
             );
-            let () = connect_height(&mut rwtxn, 50)?;
+            let () = expire_swaps(&fx.state, &mut rwtxn, 50)?;
             assert_eq!(
                 fx.state.is_output_locked_to_swap(&rwtxn, &fx.outpoint)?,
                 None

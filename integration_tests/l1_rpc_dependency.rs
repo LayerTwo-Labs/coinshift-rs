@@ -42,7 +42,7 @@ async fn wait_for_swap_in_block(
     Ok(())
 }
 
-/// Without RPC config, swap stays Pending after BMM (process_coinshift skips L1 lookup).
+/// Without RPC config, swap stays Pending after BMM (no search of L1 blocks).
 async fn l1_rpc_dependency_task(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
@@ -91,7 +91,7 @@ async fn l1_rpc_dependency_task(
     .await?;
     sleep(std::time::Duration::from_millis(500)).await;
 
-    // BMM more blocks so process_coinshift runs (no L1 RPC configured in test)
+    // BMM more blocks (no L1 RPC configured in test)
     for _ in 0..3 {
         sidechain.bmm_single(&mut enforcer_post_setup).await?;
         sleep(std::time::Duration::from_millis(400)).await;

@@ -749,7 +749,7 @@ stateDiagram-v2
         <tr><td><code>lib/state/block.rs</code></td><td><code>connect</code> writes reservations and locks; <code>disconnect_tip</code> reverses both</td></tr>
         <tr><td><code>lib/state/mod.rs</code></td><td>The <code>swap_reservations</code> database, mempool dispatch, reconstruction</td></tr>
         <tr><td><code>lib/state/l1_proof.rs</code></td><td>The L1 payment proof and its checks</td></tr>
-        <tr><td><code>lib/state/two_way_peg_data.rs</code></td><td><code>query_and_update_swap</code> — the parent-chain polling that drives <code>SwapState</code></td></tr>
+        <tr><td><code>lib/node/l1_payment_search.rs</code></td><td><code>L1PaymentSearch</code> — the search of L1 blocks that drives <code>SwapState</code></td></tr>
         <tr><td><code>lib/types/swap.rs</code></td><td><code>SwapReservation</code>, <code>ParentChainType</code> and its windows</td></tr>
         <tr><td><code>lib/wallet.rs</code></td><td><code>create_swap_accept_tx</code> — coin selection restricted to the reserved address</td></tr>
         <tr><td><code>lib/node/net_task.rs</code></td><td>Peer relay: validates then drops the peer on failure</td></tr>

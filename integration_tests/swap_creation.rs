@@ -36,7 +36,7 @@ use crate::{
 };
 
 /// Initial setup for the test
-async fn setup(
+pub async fn setup(
     bin_paths: &BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<EnforcerPostSetup> {
@@ -79,7 +79,7 @@ async fn mine_to_core(
 
 /// Pay a swap on L1 with the commitment for `claimer`, mine the payment, and
 /// return its txid
-async fn pay_swap_on_l1(
+pub async fn pay_swap_on_l1(
     enforcer_post_setup: &EnforcerPostSetup,
     sidechain: &PostSetup,
     swap_id: SwapId,
