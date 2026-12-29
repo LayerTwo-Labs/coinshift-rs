@@ -29,6 +29,7 @@ use crate::{
     node_events::node_events_trial,
     setup::{Init, PostSetup},
     spend_unconfirmed::{spend_unconfirmed_off_trial, spend_unconfirmed_trial},
+    swap_cancel::swap_cancel_trial,
     swap_creation::{
         swap_creation_fixed_trial, swap_creation_open_fill_trial,
         swap_creation_open_trial,
@@ -239,6 +240,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         swap_creation_open_fill_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        swap_cancel_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
