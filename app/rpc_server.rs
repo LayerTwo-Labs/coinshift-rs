@@ -11,7 +11,9 @@ use coinshift::{
         wallet::{Balance, TransferDests},
     },
 };
-use coinshift_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
+use coinshift_app_rpc_api::{
+    self as rpc_api, logger::RedactingLoggerLayer, typewit::const_marker::Bool,
+};
 use jsonrpsee::{
     core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
     server::Server,
@@ -987,7 +989,8 @@ pub async fn run_server(
             .layer(tracer())
             .layer(CorsLayer::permissive())
     };
-    let rpc_middleware = || RpcServiceBuilder::new().rpc_logger(1024);
+    let rpc_middleware =
+        || RpcServiceBuilder::new().layer(RedactingLoggerLayer::new(1024));
 
     let server = Server::builder()
         .set_http_middleware(http_middleware())

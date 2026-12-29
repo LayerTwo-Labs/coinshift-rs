@@ -6,6 +6,7 @@ use std::{
 
 use clap::Parser as _;
 use coinshift::parent_chain_rpc;
+use coinshift_app_rpc_api::logger::is_loggable;
 use futures::StreamExt as _;
 use mimalloc::MiMalloc;
 use tokio::signal::ctrl_c;
@@ -173,6 +174,7 @@ fn set_tracing_subscriber(
         .with_writer(LineBufferWriter::from(&line_buffer));
     let tracing_subscriber = tracing_subscriber::registry()
         .with(targets_filter)
+        .with(tracing_filter::filter_fn(is_loggable))
         .with(stdout_layer)
         .with(capture_layer)
         .with(rolling_log_layer);

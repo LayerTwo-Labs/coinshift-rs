@@ -3,6 +3,7 @@
 /// Exported for convenience
 pub use typewit;
 
+pub mod logger;
 mod schema;
 
 pub mod open_api {
