@@ -805,21 +805,7 @@ impl App {
                 requested,
             });
         }
-        let locked_utxos: HashMap<OutPoint, Output> = self
-            .node
-            .get_all_utxos()?
-            .into_iter()
-            .filter(|(_, output)| match &output.content {
-                types::OutputContent::SwapPending {
-                    swap_id: locked_swap_id,
-                    ..
-                } => *locked_swap_id == swap_id.0,
-                _ => false,
-            })
-            .collect();
-        if locked_utxos.is_empty() {
-            return Err(Error::NoSwapEscrow { swap_id });
-        }
+        let locked_utxos = self.swap_escrow_utxos(swap_id)?;
         // `Wallet::authorize` finds the address of each input in the wallet
         let _derived_new: bool = self.wallet.put_utxos(
             &HashMap::new(),
@@ -836,6 +822,54 @@ impl App {
             proof,
         )?;
         Ok(tx)
+    }
+
+    /// Build a `SwapCancel` for `swap_id`, ready to sign. The escrow, less
+    /// `fee`, goes back to this wallet.
+    pub fn build_swap_cancel(
+        &self,
+        swap_id: SwapId,
+        fee: bitcoin::Amount,
+    ) -> Result<Transaction, Error> {
+        let locked_utxos = self.swap_escrow_utxos(swap_id)?;
+        // `Wallet::authorize` finds the address of each input in the wallet
+        let _derived_new: bool = self.wallet.put_utxos(
+            &HashMap::new(),
+            &HashMap::new(),
+            &locked_utxos,
+        )?;
+        let accumulator = self.node.get_tip_accumulator()?;
+        let tx = self.wallet.create_swap_cancel_tx(
+            &accumulator,
+            swap_id,
+            locked_utxos.into_iter().collect(),
+            fee,
+        )?;
+        Ok(tx)
+    }
+
+    /// The unspent `SwapPending` outputs of `swap_id`
+    fn swap_escrow_utxos(
+        &self,
+        swap_id: SwapId,
+    ) -> Result<HashMap<OutPoint, Output>, Error> {
+        let locked_utxos: HashMap<OutPoint, Output> = self
+            .node
+            .get_all_utxos()?
+            .into_iter()
+            .filter(|(_, output)| match &output.content {
+                types::OutputContent::SwapPending {
+                    swap_id: locked_swap_id,
+                    ..
+                } => *locked_swap_id == swap_id.0,
+                types::OutputContent::Value(_)
+                | types::OutputContent::Withdrawal { .. } => false,
+            })
+            .collect();
+        if locked_utxos.is_empty() {
+            return Err(Error::NoSwapEscrow { swap_id });
+        }
+        Ok(locked_utxos)
     }
 
     pub fn sign_and_send(&self, tx: Transaction) -> Result<(), Error> {

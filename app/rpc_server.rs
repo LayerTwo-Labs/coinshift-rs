@@ -702,12 +702,9 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
 }
 
 impl RpcServerImpl<true> {
-    /// Returns the creator address of a swap of this wallet. Only the creator
-    /// can cancel a swap.
-    fn resolve_swap_creator(
-        &self,
-        swap_id: &SwapId,
-    ) -> anyhow::Result<Option<Address>> {
+    /// Refuse a swap that this wallet did not create. Only the creator can
+    /// cancel a swap.
+    fn check_swap_creator(&self, swap_id: &SwapId) -> anyhow::Result<()> {
         let rotxn = self
             .app
             .node
@@ -726,7 +723,7 @@ impl RpcServerImpl<true> {
         };
         let our_addresses = self.app.wallet.get_addresses()?;
         if our_addresses.contains(&creator) {
-            Ok(Some(creator))
+            Ok(())
         } else {
             Err(state::Error::SwapNotCreator.into())
         }
@@ -937,17 +934,19 @@ impl rpc_api::coinshift::RpcServer for RpcServerImpl<true> {
         Ok(swaps)
     }
 
-    async fn cancel_swap(&self, swap_id: SwapId) -> RpcResult<()> {
-        let creator =
-            self.resolve_swap_creator(&swap_id).map_err(custom_err)?;
-        let mut rwtxn = self.app.node.env().write_txn().map_err(custom_err)?;
-        self.app
-            .node
-            .state()
-            .cancel_swap(&mut rwtxn, &swap_id, creator.as_ref())
+    async fn cancel_swap(
+        &self,
+        swap_id: SwapId,
+        fee_sats: Option<u64>,
+    ) -> RpcResult<Txid> {
+        let () = self.check_swap_creator(&swap_id).map_err(custom_err)?;
+        let tx = self
+            .app
+            .build_swap_cancel(swap_id, Amount::from_sat(fee_sats.unwrap_or(0)))
             .map_err(custom_err)?;
-        rwtxn.commit().map_err(custom_err)?;
-        Ok(())
+        let txid = tx.txid();
+        self.app.sign_and_send(tx).map_err(custom_err)?;
+        Ok(txid)
     }
 }
 

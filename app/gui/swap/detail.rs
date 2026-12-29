@@ -585,29 +585,23 @@ impl SwapDetail {
             }
             self.claim_error = Some("Pending swap not found in mempool".into());
         } else {
-            let creator = swap.l2_creator_address.as_ref();
-            let mut rwtxn = match app.node.env().write_txn() {
-                Ok(txn) => txn,
+            let tx = match app.build_swap_cancel(swap_id, bitcoin::Amount::ZERO)
+            {
+                Ok(tx) => tx,
                 Err(err) => {
                     self.claim_error =
-                        Some(format!("Failed to get write txn: {err:#}"));
+                        Some(format!("Failed to cancel: {err:#}"));
                     return;
                 }
             };
-
-            if let Err(err) =
-                app.node.state().cancel_swap(&mut rwtxn, &swap_id, creator)
-            {
-                self.claim_error = Some(format!("Failed to cancel: {err:#}"));
+            let txid = tx.txid();
+            if let Err(err) = app.sign_and_send(tx) {
+                self.claim_error =
+                    Some(format!("Failed to send transaction: {err:#}"));
                 return;
             }
-
-            if let Err(err) = rwtxn.commit() {
-                self.claim_error = Some(format!("Failed to commit: {err:#}"));
-                return;
-            }
-
-            self.success_message = Some("Swap cancelled".into());
+            self.success_message =
+                Some(format!("Swap cancel sent! TxID: {txid}"));
             list.refresh_swaps(app);
         }
     }
