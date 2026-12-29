@@ -687,7 +687,7 @@ mod tests {
             let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
             let archive = Archive::new(&env)?;
             let mempool = MemPool::new(&env)?;
-            let state = State::new(&env)?;
+            let state = State::new(&env, Network::Regtest)?;
             let header = Header {
                 merkle_root: MerkleRoot::from([0; 32]),
                 prev_side_hash: None,

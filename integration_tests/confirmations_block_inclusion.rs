@@ -72,7 +72,7 @@ async fn confirmations_block_inclusion_task(
         .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
         .await?;
 
-    let l1_recipient = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     let (swap_id, txid) = sidechain
         .rpc_client

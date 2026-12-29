@@ -1,8 +1,7 @@
-use coinshift::parent_chain_rpc;
 use coinshift::types::{Address, ParentChainType};
 use eframe::egui::{self, Button, Color32, ComboBox, RichText, TextEdit};
 
-use crate::app::App;
+use crate::{app::App, gui::util::parent_chain_label};
 
 #[derive(Debug)]
 pub struct CreateSwap {
@@ -16,15 +15,10 @@ pub struct CreateSwap {
     error_message: Option<String>,
 }
 
-impl Default for CreateSwap {
-    fn default() -> Self {
-        let supported = parent_chain_rpc::supported_l1_parent_chain_types();
-        let first = supported
-            .first()
-            .copied()
-            .unwrap_or(ParentChainType::Signet);
+impl CreateSwap {
+    pub fn new(parent_chain: ParentChainType) -> Self {
         Self {
-            parent_chain: first,
+            parent_chain,
             l1_recipient_address: String::new(),
             l1_amount: String::new(),
             l2_recipient: None,
@@ -34,9 +28,7 @@ impl Default for CreateSwap {
             error_message: None,
         }
     }
-}
 
-impl CreateSwap {
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
         ui.heading("Create Swap (L2 → L1)");
         ui.add_space(4.0);
@@ -53,30 +45,10 @@ impl CreateSwap {
 
         ui.horizontal(|ui| {
             ui.label("Parent chain:");
-            let supported = parent_chain_rpc::supported_l1_parent_chain_types();
-            let label = match self.parent_chain {
-                ParentChainType::Signet => "Bitcoin Signet (sBTC)",
-                ParentChainType::BCH => "Bitcoin Cash Testnet 4 (BCH)",
-                _ => "Select network",
-            };
+            let label = parent_chain_label(self.parent_chain);
             ComboBox::from_id_salt("parent_chain")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for chain in supported {
-                        let option_label = match chain {
-                            ParentChainType::Signet => "Bitcoin Signet (sBTC)",
-                            ParentChainType::BCH => {
-                                "Bitcoin Cash Testnet 4 (BCH)"
-                            }
-                            _ => continue,
-                        };
-                        ui.selectable_value(
-                            &mut self.parent_chain,
-                            *chain,
-                            option_label,
-                        );
-                    }
-                });
+                .selected_text(&label)
+                .show_ui(ui, |ui| ui.selectable_label(true, &label));
         });
 
         ui.horizontal(|ui| {
@@ -300,8 +272,7 @@ impl CreateSwap {
 
             app.node.add_created_pending_swap(swap_id);
             tracing::info!("Swap created: swap_id={}, txid={}", swap_id, txid);
-            *self = Self::default();
-            self.parent_chain = ParentChainType::BTC; // Keep parent chain selection
+            *self = Self::new(self.parent_chain);
         }
     }
 }

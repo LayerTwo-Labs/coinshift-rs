@@ -1,6 +1,10 @@
 use std::task::Poll;
 
-use coinshift::{types::wallet::Balance, util::Watchable, wallet::Wallet};
+use coinshift::{
+    types::{ParentChainType, wallet::Balance},
+    util::Watchable,
+    wallet::Wallet,
+};
 use eframe::egui::{self, RichText};
 use strum::{EnumIter, IntoEnumIterator};
 use util::{BITCOIN_LOGO_FA, BITCOIN_ORANGE, show_btc_amount};
@@ -279,13 +283,15 @@ impl EguiApp {
         let bottom_panel = BottomPanel::new(app.clone());
         let coins = Coins::new(app.as_ref());
         let console_logs = ConsoleLogs::new(logs_capture, rpc_addr);
-        let l1_config = L1Config::new(&cc.egui_ctx);
+        let swap_parent_chain =
+            ParentChainType::for_network(config.app_config.network);
+        let l1_config = L1Config::new(&cc.egui_ctx, swap_parent_chain);
         let height = app
             .as_ref()
             .and_then(|app| app.node.try_get_height().ok().flatten())
             .unwrap_or(0);
         let parent_chain = ParentChain::new(app.as_ref());
-        let swap = Swap::new(app.as_ref());
+        let swap = Swap::new(app.as_ref(), swap_parent_chain);
         Self {
             app,
             block_explorer: BlockExplorer::new(height),

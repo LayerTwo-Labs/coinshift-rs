@@ -7,7 +7,7 @@ use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
     parent_chain_rpc::{ParentChainRpcClient, RpcConfig},
-    state::{Error, State, SwapDiagnostic},
+    state::{Error, State, SwapDiagnostic, l1_proof},
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
         Output, OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
@@ -42,7 +42,7 @@ pub fn validate_swap_create(
 ) -> Result<(), Error> {
     let TxData::SwapCreate {
         swap_id,
-        parent_chain: _,
+        parent_chain,
         l1_txid_bytes: _,
         required_confirmations: _,
         l2_recipient,
@@ -96,6 +96,30 @@ pub fn validate_swap_create(
         return Err(Error::InvalidTransaction(
             "L2 amount must be greater than zero".to_string(),
         ));
+    }
+
+    // 3b. A claim must prove the L1 payment, so the swap must target the
+    // mainchain, with a recipient address that a payment can match.
+    let parent_chain = *parent_chain;
+    let mainchain = state.swap_parent_chain();
+    if parent_chain != mainchain {
+        return Err(Error::InvalidTransaction(format!(
+            "Swaps on this sidechain must target {mainchain:?}, not \
+             {parent_chain:?}"
+        )));
+    }
+    let l1_address_valid = l1_recipient_address
+        .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+        .ok()
+        .and_then(|addr| {
+            addr.require_network(parent_chain.to_bitcoin_network()).ok()
+        })
+        .is_some();
+    if !l1_address_valid {
+        return Err(Error::InvalidTransaction(format!(
+            "L1 recipient address {l1_recipient_address} is not a valid \
+             {parent_chain:?} address"
+        )));
     }
 
     // 4. Verify transaction has outputs
@@ -227,9 +251,10 @@ fn validating_height(state: &State, rotxn: &RoTxn) -> Result<u32, Error> {
 
 /// Validate a `SwapAccept`: a reservation of an open swap for a claimer.
 ///
-/// Every rule here is decided from block data alone, which is the point — the
-/// resulting `Swap::accepted_by` is identical on every node, so claim
-/// validation can rely on it (see [`validate_swap_claim_consensus`]).
+/// Every rule here is decided from block data alone, so the reservation is
+/// identical on every node. It keeps a second claimer from an L1 payment for
+/// the same swap. The proven L1 payment, not the reservation, decides who gets
+/// the escrow (see [`validate_swap_claim_consensus`]).
 pub fn validate_swap_accept(
     state: &State,
     rotxn: &RoTxn,
@@ -307,54 +332,17 @@ pub fn validate_swap_accept(
 
 /// Validate a SwapClaim transaction in the mempool.
 ///
-/// This is [`validate_swap_claim_consensus`] plus the node-local checks that
-/// consensus deliberately omits: that this node has seen the swap reach
-/// `ReadyToClaim`, and for open swaps that it has observed the L1 fill. Those
-/// come from each node's own parent-chain monitoring, so they can legitimately
-/// differ between nodes and must never gate block validation.
-///
-/// Everything that decides *who gets paid* now lives in the consensus half, so
-/// the two paths cannot drift apart the way they had.
-pub fn validate_swap_claim(
+/// The confirmations count from the `prev_main_hash` of the tip. The next block
+/// has the same mainchain parent or a later one.
+fn validate_swap_claim(
     state: &State,
     rotxn: &RoTxn,
     transaction: &Transaction,
-    _filled_transaction: &FilledTransaction,
 ) -> Result<(), Error> {
-    let TxData::SwapClaim { swap_id, .. } = &transaction.data else {
-        return Err(Error::InvalidTransaction(
-            "Expected SwapClaim transaction".to_string(),
-        ));
-    };
-
-    let swap_id = SwapId(*swap_id);
-
-    let swap = state
-        .get_swap(rotxn, &swap_id)?
-        .ok_or(Error::SwapNotFound { swap_id })?;
-
-    if !matches!(swap.state, SwapState::ReadyToClaim) {
-        return Err(Error::InvalidTransaction(format!(
-            "Swap {} is not ready to claim (state: {:?})",
-            swap_id, swap.state
-        )));
-    }
-
-    // For open swaps, verify this node has seen the L1 side filled.
-    if swap.l2_recipient.is_none() {
-        let zero_hash32 = [0u8; 32];
-        let has_l1_tx = !matches!(swap.l1_txid, SwapTxId::Hash32(h) if h == zero_hash32)
-            && !matches!(swap.l1_txid, SwapTxId::Hash(ref v) if v.is_empty() || v.iter().all(|&b| b == 0));
-
-        if !has_l1_tx {
-            return Err(Error::InvalidTransaction(
-                "Open swap cannot be claimed until L1 transaction is detected"
-                    .to_string(),
-            ));
-        }
-    }
-
-    validate_swap_claim_consensus(state, rotxn, transaction)
+    let anchor = state
+        .try_get_tip_prev_main_hash(rotxn)?
+        .ok_or(Error::NoTip)?;
+    validate_swap_claim_consensus(state, rotxn, transaction, anchor)
 }
 
 /// Refuse a spend of a `SwapPending` output that the chain does not carry yet.
@@ -398,31 +386,30 @@ pub fn validate_no_locked_outputs(
     Ok(())
 }
 
-/// Validate the deterministic swap rules for a `SwapClaim` during block
-/// validation.
+/// Validate a `SwapClaim` against consensus rules.
 ///
-/// Unlike [`validate_swap_claim`], this does not inspect the swap's `state`
-/// (`ReadyToClaim`) or whether an L1 transaction has been detected. Those are
-/// derived from each node's own parent-chain monitoring (see
-/// `two_way_peg_data::query_and_update_swap`) and are not part of consensus, so
-/// `connect` trusts the block and advances the local state to match. Enforcing
-/// them here would let a node that has not yet observed the L1 fill reject an
-/// otherwise valid block.
+/// `anchor` is the `prev_main_hash` of the L2 block. Every rule is decided from
+/// the claim, the swap record and the mainchain headers, so that every node
+/// gets the same result:
 ///
-/// What *is* enforced: the claim spends an output locked to its swap, spends
-/// nothing locked to another swap, and pays the full `l2_amount` to the address
-/// entitled to it — the recipient fixed at creation for a pre-specified swap,
-/// or the holder of a live `SwapAccept` reservation for an open one. Both come
-/// from block data, so every node reaches the same verdict.
-pub fn validate_swap_claim_consensus(
+/// - the claim spends at least one output locked to its swap and nothing
+///   locked to another swap;
+/// - the swap record exists (fail closed on a missing or unreadable one);
+/// - `proof_data` proves a parent-chain payment of at least `l1_amount` to
+///   the swap's L1 recipient, in an ancestor of `anchor` at least
+///   `required_confirmations` deep, with a commitment to this swap and to an
+///   L2 claimer address (see [`l1_proof`]);
+/// - the claim pays that claimer at least `l2_amount`.
+fn validate_swap_claim_consensus(
     state: &State,
     rotxn: &RoTxn,
     transaction: &Transaction,
+    anchor: bitcoin::BlockHash,
 ) -> Result<(), Error> {
     let TxData::SwapClaim {
         swap_id,
         l2_claimer_address,
-        ..
+        proof_data,
     } = &transaction.data
     else {
         return Err(Error::InvalidTransaction(
@@ -454,8 +441,6 @@ pub fn validate_swap_claim_consensus(
         ));
     }
 
-    let height = validating_height(state, rotxn)?;
-
     // Fail closed if the swap record cannot be read. `State::get_swap` reports a
     // corrupted record as `Ok(None)`, and skipping the payout rule in that case
     // would let the escrow be spent to anywhere — on whichever nodes happened to
@@ -463,39 +448,27 @@ pub fn validate_swap_claim_consensus(
     let swap = state
         .get_swap(rotxn, &swap_id)?
         .ok_or(Error::SwapNotFound { swap_id })?;
+
+    let proof = proof_data.as_deref().ok_or(Error::MissingL1Proof)?;
+    let payment = state.verify_l1_payment_proof(rotxn, proof, &swap, anchor)?;
+    let expected_recipient = payment.claimer;
+
+    if let Some(declared) = l2_claimer_address
+        && *declared != expected_recipient
     {
-        // Who is entitled to the escrow, according to the chain alone.
-        let Some(expected_recipient) =
-            state.entitled_claimer_at(rotxn, &swap, height)?
-        else {
-            return Err(Error::InvalidTransaction(format!(
-                "Open swap {} has no live reservation at height {}; it must be \
-                 reserved by a SwapAccept before it can be claimed",
-                swap_id, height
-            )));
-        };
+        return Err(Error::InvalidTransaction(format!(
+            "SwapClaim declares claimer {} but the L1 payment for swap {} \
+             commits to {}",
+            declared, swap_id, expected_recipient
+        )));
+    }
 
-        // The claim may still carry the legacy `l2_claimer_address` field. If
-        // it does, it must agree with the reservation rather than override it.
-        if let Some(declared) = l2_claimer_address
-            && *declared != expected_recipient
-        {
-            return Err(Error::InvalidTransaction(format!(
-                "SwapClaim declares claimer {} but swap {} is reserved for {}",
-                declared, swap_id, expected_recipient
-            )));
-        }
-
-        // Paying the recipient a token amount and keeping the rest is the same
-        // theft with an extra output, so require the full amount.
-        let amount_to_recipient =
-            amount_paid_to(transaction, &expected_recipient)?;
-        if amount_to_recipient < swap.l2_amount {
-            return Err(Error::InvalidTransaction(format!(
-                "SwapClaim must pay at least {} to {}, but pays {}",
-                swap.l2_amount, expected_recipient, amount_to_recipient
-            )));
-        }
+    let amount_to_recipient = amount_paid_to(transaction, &expected_recipient)?;
+    if amount_to_recipient < swap.l2_amount {
+        return Err(Error::InvalidTransaction(format!(
+            "SwapClaim must pay at least {} to {}, but pays {}",
+            swap.l2_amount, expected_recipient, amount_to_recipient
+        )));
     }
 
     Ok(())
@@ -506,21 +479,22 @@ pub fn validate_swap_claim_consensus(
 /// Block validation must enforce the same swap rules as the mempool path in
 /// [`State::validate_transaction`]; otherwise a miner could include a swap
 /// transaction that no node would accept from the mempool, e.g. a regular
-/// transaction spending a swap-locked output, or a claim that pays the attacker
-/// instead of the swap recipient. `SwapClaim` uses the consensus subset that
-/// ignores node-local L1 state; see [`validate_swap_claim_consensus`].
+/// transaction spending a swap-locked output, or a claim that pays an address
+/// other than the swap recipient. `anchor` is the block header's
+/// `prev_main_hash`; see [`validate_swap_claim_consensus`].
 pub fn validate_block_transaction(
     state: &State,
     rotxn: &RoTxn,
     transaction: &Transaction,
     filled_transaction: &FilledTransaction,
+    anchor: bitcoin::BlockHash,
 ) -> Result<(), Error> {
     match &transaction.data {
         TxData::SwapCreate { .. } => {
             validate_swap_create(state, rotxn, transaction, filled_transaction)
         }
         TxData::SwapClaim { .. } => {
-            validate_swap_claim_consensus(state, rotxn, transaction)
+            validate_swap_claim_consensus(state, rotxn, transaction, anchor)
         }
         TxData::SwapAccept { .. } => {
             validate_swap_accept(state, rotxn, transaction, filled_transaction)
@@ -564,7 +538,7 @@ pub fn validate_mempool_transaction(
             validate_swap_create(state, rotxn, transaction, filled_transaction)
         }
         TxData::SwapClaim { .. } => {
-            validate_swap_claim(state, rotxn, transaction, filled_transaction)
+            validate_swap_claim(state, rotxn, transaction)
         }
         TxData::SwapAccept { .. } => {
             validate_swap_accept(state, rotxn, transaction, filled_transaction)
@@ -658,31 +632,15 @@ pub(in crate::state) fn connect_block_transaction(
         }
         TxData::SwapClaim {
             swap_id,
-            l2_claimer_address,
-            ..
+            l2_claimer_address: _,
+            proof_data,
         } => {
             let swap_id = SwapId(*swap_id);
+            let proof = proof_data.as_deref().ok_or(Error::MissingL1Proof)?;
+            let (l1_txid, claimer) = l1_proof::payment_summary(proof)?;
             let mut swap = state
                 .get_swap(rwtxn, &swap_id)?
                 .ok_or(Error::SwapNotFound { swap_id })?;
-            // If this node has not yet observed the L1 fill (swap state set
-            // by local, non-deterministic L1 monitoring), trust the block and
-            // advance the swap to ReadyToClaim.
-            if !matches!(swap.state, SwapState::ReadyToClaim) {
-                tracing::warn!(
-                    %swap_id,
-                    state = ?swap.state,
-                    "SwapClaim in block but local swap not ReadyToClaim; \
-                     advancing state to match block"
-                );
-                swap.state = SwapState::ReadyToClaim;
-                state.save_swap(rwtxn, &swap)?;
-            }
-            if swap.l2_recipient.is_none() && l2_claimer_address.is_none() {
-                return Err(Error::InvalidTransaction(
-                    "Open swap claim requires l2_claimer_address".to_string(),
-                ));
-            }
             for (outpoint, _) in &filled.transaction.inputs {
                 if state.is_output_locked_to_swap(rwtxn, outpoint)?
                     == Some(swap_id)
@@ -690,6 +648,8 @@ pub(in crate::state) fn connect_block_transaction(
                     state.unlock_output_from_swap(rwtxn, outpoint)?;
                 }
             }
+            swap.update_l1_txid(SwapTxId::from_bitcoin_txid(&l1_txid));
+            swap.set_l2_claimer_address(claimer);
             swap.mark_completed();
             state.save_swap(rwtxn, &swap)?;
         }
@@ -763,19 +723,15 @@ pub(in crate::state) fn disconnect_block_transaction(
 /// This should be called when connecting 2WPD to check for L1 transactions
 /// that match pending swaps.
 ///
-/// IMPORTANT: This queries the SWAP TARGET CHAIN (e.g., Signet), NOT the sidechain's
-/// mainchain (e.g., Regtest). The swap target chain is specified in swap.parent_chain.
-///
 /// Flow:
 /// 1. Get all pending swaps
-/// 2. For each swap, query swap.parent_chain (e.g., Signet) for transactions
-/// 3. Match transactions by: l1_recipient_address and l1_amount
+/// 2. For each swap, query swap.parent_chain for transactions
+/// 3. Match transactions by: l1_recipient_address, l1_amount and the swap
+///    commitment
 /// 4. Update swap state based on found transactions and confirmations
 ///
-/// **BMM / header chain / merkle proof:** None of these are used for swap L1
-/// verification in this repo. L1 presence and confirmations are taken from the
-/// configured parent chain RPC only (no BMM reports, no per–parent-chain header
-/// chain for swaps, no merkle proof of L1 tx in block).
+/// The result is local to this node: it tells the user when to claim. A
+/// `SwapClaim` carries its own proof of the L1 payment.
 ///
 /// Query L1 blockchain for matching transactions and update swap.
 ///
@@ -807,14 +763,14 @@ fn query_and_update_swap(
         return Ok(false);
     }
 
-    // Only accept transactions that are confirmed and included in a block,
-    // and not older than the chain's max L1 tx age
+    // Only accept transactions that are confirmed, not older than the chain's
+    // max L1 tx age, and that a claim of this swap can prove
     let max_age = swap.parent_chain.max_l1_tx_age_blocks();
     let matches: Vec<_> = matches
         .into_iter()
-        .filter(|(_, tx_info)| {
-            if tx_info.confirmations == 0 || tx_info.blockheight.is_none() {
-                return false;
+        .filter_map(|(sender_address, tx_info)| {
+            if tx_info.confirmations == 0 {
+                return None;
             }
             if tx_info.confirmations > max_age {
                 tracing::info!(
@@ -824,25 +780,30 @@ fn query_and_update_swap(
                     max_age = %max_age,
                     "Rejecting L1 tx: too old (confirmations exceed max_l1_tx_age_blocks)"
                 );
-                return false;
+                return None;
             }
-            true
+            let (committed_swap_id, claimer) = tx_info.swap_commitment()?;
+            if committed_swap_id != swap.id
+                || swap.l2_recipient.is_some_and(|addr| addr != claimer)
+            {
+                return None;
+            }
+            Some((sender_address, tx_info, claimer))
         })
         .collect();
     if matches.is_empty() {
         tracing::debug!(
             swap_id = %swap.id,
-            "No confirmed or block-included L1 match; rejecting unconfirmed, mempool-only, or too-old tx"
+            "No L1 match that is confirmed, recent, and commits to the swap"
         );
         return Ok(false);
     }
 
     // Use the first valid match (most recent transaction)
     // In a production system, you might want to handle multiple matches differently
-    let (sender_address, tx_info) = &matches[0];
+    let (sender_address, tx_info, claimer) = &matches[0];
 
-    // Convert txid string from parent chain RPC (RPC byte order) to SwapTxId (canonical storage)
-    let l1_txid = SwapTxId::from_hex_rpc(&tx_info.txid)
+    let l1_txid = SwapTxId::from_hex(&tx_info.txid)
         .map_err(|_| crate::parent_chain_rpc::Error::InvalidResponse)?;
 
     // Check if this is an update or new detection
@@ -875,10 +836,8 @@ fn query_and_update_swap(
             "Detected new L1 transaction for swap"
         );
 
-        // Update swap with L1 transaction
-        // For open swaps, we don't store the sender address here - the claimer will provide
-        // their L2 address when claiming, and we'll verify they sent the L1 transaction
         swap.update_l1_txid(l1_txid);
+        swap.set_l2_claimer_address(*claimer);
 
         // Save the sidechain block reference where this validation occurred
         swap.set_l1_txid_validation_block(block_hash, block_height);
@@ -953,12 +912,11 @@ fn process_coinshift_transactions(
         Vec::new();
 
     for mut swap in swaps {
-        // Only process L2 → L1 swaps that are pending or waiting for confirmations
-        if !matches!(
-            swap.state,
-            SwapState::Pending | SwapState::WaitingConfirmations(..)
-        ) {
-            continue;
+        match swap.state {
+            SwapState::Pending
+            | SwapState::WaitingConfirmations(..)
+            | SwapState::ReadyToClaim => {}
+            SwapState::Completed | SwapState::Cancelled => continue,
         }
 
         pending_swaps_count += 1;
@@ -975,7 +933,8 @@ fn process_coinshift_transactions(
             "Checking swap for matching L1 transactions"
         );
 
-        // Check if swap has expired
+        // Expiry unlocks outputs, so it must not depend on the L1 progress in
+        // `swap.state`, which comes from the RPC of this node.
         if let Some(expires_at) = swap.expires_at_height
             && block_height >= expires_at
         {
@@ -1014,14 +973,10 @@ fn process_coinshift_transactions(
             continue;
         }
 
-        // For L2 → L1 swaps, we need to check if the L1 transaction exists
-        // on the SWAP TARGET CHAIN (swap.parent_chain), NOT the sidechain's mainchain.
-        //
-        // Example:
-        // - Sidechain mainchain: Regtest (for deposits/withdrawals)
-        // - Swap target: Signet (for coinshift transactions)
-        // - We query Signet for transactions, not Regtest!
-        //
+        if matches!(swap.state, SwapState::ReadyToClaim) {
+            continue;
+        }
+
         let l1_amount_str =
             swap.l1_amount.to_string_in(bitcoin::Denomination::Bitcoin);
         let l1_amount_sats = swap.l1_amount.to_sat();
@@ -2186,30 +2141,6 @@ impl State {
         Ok(())
     }
 
-    /// The address entitled to a swap's escrow at `height`, according to block
-    /// data alone: the recipient fixed at creation, or the holder of a live
-    /// reservation on an open swap.
-    ///
-    /// Returns `None` for an open swap that is unreserved or whose reservation
-    /// has lapsed — nobody may claim it until it is reserved again.
-    pub fn entitled_claimer_at(
-        &self,
-        rotxn: &RoTxn,
-        swap: &Swap,
-        height: u32,
-    ) -> Result<Option<Address>, Error> {
-        if let Some(recipient) = swap.l2_recipient {
-            return Ok(Some(recipient));
-        }
-        let Some(reservation) = self.get_swap_reservation(rotxn, &swap.id)?
-        else {
-            return Ok(None);
-        };
-        Ok(reservation
-            .is_live_at(swap.parent_chain, height)
-            .then_some(reservation.claimer))
-    }
-
     /// Update swap L1 transaction ID and state
     /// Called when a coinshift transaction is detected on L1
     /// For open swaps, l1_claimer_address should be the address of the person who sent the L1 transaction;
@@ -2527,8 +2458,17 @@ impl State {
                             );
                         }
                     }
-                    TxData::SwapClaim { swap_id, .. } => {
+                    TxData::SwapClaim {
+                        swap_id,
+                        l2_claimer_address: _,
+                        proof_data,
+                    } => {
                         let swap_id = SwapId(*swap_id);
+                        let proof = proof_data
+                            .as_deref()
+                            .ok_or(Error::MissingL1Proof)?;
+                        let (l1_txid, claimer) =
+                            l1_proof::payment_summary(proof)?;
 
                         // Get swap and update its state
                         if let Some(mut swap) =
@@ -2547,6 +2487,10 @@ impl State {
                             }
 
                             // Mark swap as completed
+                            swap.update_l1_txid(SwapTxId::from_bitcoin_txid(
+                                &l1_txid,
+                            ));
+                            swap.set_l2_claimer_address(claimer);
                             swap.mark_completed();
                             self.save_swap(rwtxn, &swap)?;
                         } else {
@@ -2602,12 +2546,14 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::hashes::Hash as _;
     use sneed::Env;
 
     use super::*;
     use crate::types::{
-        Address, OutPoint, Output, OutputContent, ParentChainType, Swap,
-        SwapDirection, SwapTxId, Transaction, Txid,
+        Address, Header, MerkleRoot, Network, NonZeroBitcoinBlockHash,
+        OutPoint, Output, OutputContent, ParentChainType, Swap, SwapDirection,
+        SwapState, SwapTxId, Transaction, Txid,
     };
 
     fn sat(value: u64) -> bitcoin::Amount {
@@ -2620,8 +2566,23 @@ mod tests {
         let mut opts = heed::EnvOpenOptions::new();
         opts.map_size(10 * 1024 * 1024).max_dbs(State::NUM_DBS);
         let env = unsafe { Env::open(&opts, dir.path()) }.unwrap();
-        let state = State::new(&env).unwrap();
+        let state = State::new(&env, Network::Regtest).unwrap();
         (dir, env, state)
+    }
+
+    /// Anchor for tests that do not check an L1 payment proof
+    fn no_anchor() -> bitcoin::BlockHash {
+        bitcoin::BlockHash::all_zeros()
+    }
+
+    const L1_RECIPIENT: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+    fn l1_recipient() -> bitcoin::Address {
+        L1_RECIPIENT
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .unwrap()
+            .require_network(bitcoin::Network::Regtest)
+            .unwrap()
     }
 
     /// A regular (non-claim) transaction that spends a swap-locked output must
@@ -2641,7 +2602,6 @@ mod tests {
                 swap_id: swap_id.0,
             },
         };
-
         let mut rwtxn = env.write_txn().unwrap();
         state
             .lock_output_to_swap(&mut rwtxn, &outpoint, &swap_id)
@@ -2664,7 +2624,13 @@ mod tests {
         };
 
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "spending a locked output in a regular tx should be rejected, got {result:?}"
@@ -2706,17 +2672,19 @@ mod tests {
         );
     }
 
-    fn pre_specified_swap_state() -> (
-        temp_dir::TempDir,
-        Env,
-        State,
-        SwapId,
-        OutPoint,
-        Output,
-        Address,
-    ) {
+    /// A swap with `l2_amount` 50_000 escrowed in one locked output, either
+    /// open (`l2_recipient == None`) or fixed to `recipient`.
+    struct SwapFixture {
+        _dir: temp_dir::TempDir,
+        env: Env,
+        state: State,
+        swap: Swap,
+        outpoint: OutPoint,
+        locked_output: Output,
+    }
+
+    fn swap_fixture(l2_recipient: Option<Address>) -> SwapFixture {
         let (dir, env, state) = test_state();
-        let recipient = Address([3u8; 20]);
         let creator = Address([5u8; 20]);
         let swap_id = SwapId([8u8; 32]);
         let outpoint = OutPoint::Regular {
@@ -2724,7 +2692,7 @@ mod tests {
             vout: 0,
         };
         let locked_output = Output {
-            address: recipient,
+            address: creator,
             content: OutputContent::SwapPending {
                 value: sat(50_000),
                 swap_id: swap_id.0,
@@ -2735,10 +2703,10 @@ mod tests {
             SwapDirection::L2ToL1,
             ParentChainType::Regtest,
             SwapTxId::Hash32([0u8; 32]),
-            None,
-            Some(recipient),
+            Some(2), // required_confirmations
+            l2_recipient,
             sat(50_000),
-            "rbtc-recipient".to_string(),
+            L1_RECIPIENT.to_string(),
             sat(40_000),
             0,
             None,
@@ -2752,119 +2720,383 @@ mod tests {
             .unwrap();
         rwtxn.commit().unwrap();
 
-        (dir, env, state, swap_id, outpoint, locked_output, recipient)
+        SwapFixture {
+            _dir: dir,
+            env,
+            state,
+            swap,
+            outpoint,
+            locked_output,
+        }
     }
 
-    /// A claim of a pre-specified swap that pays someone other than the
-    /// recipient fixed at creation must be rejected by block validation.
-    #[test]
-    fn block_validation_rejects_claim_to_wrong_recipient() {
-        let (_dir, env, state, swap_id, outpoint, locked_output, _recipient) =
-            pre_specified_swap_state();
+    fn pre_specified_swap_state() -> (
+        temp_dir::TempDir,
+        Env,
+        State,
+        SwapId,
+        OutPoint,
+        Output,
+        Address,
+    ) {
+        let recipient = Address([3u8; 20]);
+        let SwapFixture {
+            _dir,
+            env,
+            state,
+            swap,
+            outpoint,
+            locked_output,
+        } = swap_fixture(Some(recipient));
+        (
+            _dir,
+            env,
+            state,
+            swap.id,
+            outpoint,
+            locked_output,
+            recipient,
+        )
+    }
 
-        let tx = Transaction {
+    /// A synthetic mainchain in `state.main_header_infos`: base block at
+    /// height 100, the payment block at 101, then two more. Returns the proof
+    /// for `payment` and the block hashes from the payment block up to the
+    /// tip, so a test can pick its anchor (and thus the confirmation count).
+    fn install_payment(
+        state: &State,
+        env: &Env,
+        payment: &bitcoin::Transaction,
+    ) -> (Vec<u8>, Vec<bitcoin::BlockHash>) {
+        use crate::{
+            state::l1_proof::test_support::{
+                block_with, chain, header_info, proof_for,
+            },
+            types::proto::mainchain::BlockHeaderInfo,
+        };
+        let base = bitcoin::BlockHash::from_byte_array([1u8; 32]);
+        let mut rwtxn = env.write_txn().unwrap();
+        state
+            .main_header_infos
+            .put(
+                &mut rwtxn,
+                &base,
+                &BlockHeaderInfo {
+                    block_hash: NonZeroBitcoinBlockHash::new(base).unwrap(),
+                    prev_block_hash: bitcoin::BlockHash::from_byte_array(
+                        [0u8; 32],
+                    ),
+                    height: 100,
+                    work: bitcoin::Work::from_be_bytes([0u8; 32]),
+                },
+            )
+            .unwrap();
+        let payment_block = block_with(base, payment.clone());
+        state
+            .main_header_infos
+            .put(
+                &mut rwtxn,
+                &payment_block.block_hash(),
+                &header_info(&payment_block, 101),
+            )
+            .unwrap();
+        let mut hashes = vec![payment_block.block_hash()];
+        for (block, info) in chain(payment_block.block_hash(), 101, 2) {
+            state
+                .main_header_infos
+                .put(&mut rwtxn, &block.block_hash(), &info)
+                .unwrap();
+            hashes.push(block.block_hash());
+        }
+        rwtxn.commit().unwrap();
+        (proof_for(&payment_block, payment), hashes)
+    }
+
+    /// An L1 payment of the swap's `l1_amount` to its recipient, committing
+    /// to the swap and `claimer`.
+    fn l1_payment(swap: &Swap, claimer: &Address) -> bitcoin::Transaction {
+        crate::state::l1_proof::test_support::payment(
+            &l1_recipient(),
+            swap.l1_amount,
+            Some(l1_proof::commitment_script_for(&swap.id, claimer)),
+        )
+    }
+
+    fn claim_tx(
+        swap_id: SwapId,
+        outpoint: OutPoint,
+        declared_claimer: Option<Address>,
+        outputs: Vec<(Address, u64)>,
+        proof_data: Option<Vec<u8>>,
+    ) -> Transaction {
+        Transaction {
             inputs: vec![(outpoint, [0u8; 32])].into(),
             proof: Default::default(),
-            outputs: vec![Output {
-                address: Address([4u8; 20]), // attacker, not the recipient
-                content: OutputContent::Value(sat(49_000)),
-            }]
-            .into(),
+            outputs: outputs
+                .into_iter()
+                .map(|(address, value)| Output {
+                    address,
+                    content: OutputContent::Value(sat(value)),
+                })
+                .collect::<Vec<_>>()
+                .into(),
             data: TxData::SwapClaim {
                 swap_id: swap_id.0,
-                l2_claimer_address: None,
-                proof_data: None,
+                l2_claimer_address: declared_claimer,
+                proof_data,
             },
-        };
+        }
+    }
+
+    fn validate_claim(
+        fx: &SwapFixture,
+        tx: &Transaction,
+        anchor: bitcoin::BlockHash,
+    ) -> Result<(), Error> {
         let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
+            spent_utxos: vec![fx.locked_output.clone()],
             transaction: tx.clone(),
         };
+        let rotxn = fx.env.read_txn().unwrap();
+        validate_block_transaction(&fx.state, &rotxn, tx, &filled, anchor)
+    }
 
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+    #[test]
+    fn block_validation_rejects_claim_without_proof() {
+        let fx = swap_fixture(None);
+        let other = Address([4u8; 20]);
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            Some(other),
+            vec![(other, 50_000)],
+            None,
+        );
+        let result = validate_claim(&fx, &tx, no_anchor());
         assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim paying the wrong recipient should be rejected, got {result:?}"
+            matches!(result, Err(Error::MissingL1Proof)),
+            "claim without proof must be rejected, got {result:?}"
         );
     }
 
-    /// A claim that does pay the pre-specified recipient and spends the locked
-    /// output must still pass block validation.
     #[test]
-    fn block_validation_accepts_claim_to_recipient() {
-        let (_dir, env, state, swap_id, outpoint, locked_output, recipient) =
-            pre_specified_swap_state();
+    fn block_validation_accepts_claim_with_proof_paying_committed_claimer() {
+        let fx = swap_fixture(None);
+        let claimer = Address([7u8; 20]);
+        let (proof, hashes) = install_payment(
+            &fx.state,
+            &fx.env,
+            &l1_payment(&fx.swap, &claimer),
+        );
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(claimer, 50_000)],
+            Some(proof),
+        );
+        let result = validate_claim(&fx, &tx, hashes[1]);
+        assert!(result.is_ok(), "honest claim must pass, got {result:?}");
+    }
 
-        let tx = Transaction {
-            inputs: vec![(outpoint, [0u8; 32])].into(),
-            proof: Default::default(),
-            outputs: vec![Output {
-                address: recipient,
-                content: OutputContent::Value(sat(50_000)),
-            }]
-            .into(),
-            data: TxData::SwapClaim {
-                swap_id: swap_id.0,
-                l2_claimer_address: None,
-                proof_data: None,
-            },
-        };
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
+    #[test]
+    fn block_validation_rejects_claim_paying_other_than_committed_claimer() {
+        let fx = swap_fixture(None);
+        let filler = Address([7u8; 20]);
+        let other = Address([4u8; 20]);
+        let (proof, hashes) =
+            install_payment(&fx.state, &fx.env, &l1_payment(&fx.swap, &filler));
+        for (declared, outputs, what) in [
+            (Some(other), vec![(other, 50_000)], "declared and paid"),
+            (None, vec![(other, 50_000)], "paid"),
+            (None, vec![(filler, 1), (other, 49_999)], "underpaid"),
+        ] {
+            let tx = claim_tx(
+                fx.swap.id,
+                fx.outpoint,
+                declared,
+                outputs,
+                Some(proof.clone()),
+            );
+            let result = validate_claim(&fx, &tx, hashes[2]);
+            assert!(
+                matches!(result, Err(Error::InvalidTransaction(_))),
+                "{what} other must be rejected, got {result:?}"
+            );
+        }
+    }
 
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+    #[test]
+    fn block_validation_counts_confirmations_from_anchor() {
+        let fx = swap_fixture(None);
+        let claimer = Address([7u8; 20]);
+        let (proof, hashes) = install_payment(
+            &fx.state,
+            &fx.env,
+            &l1_payment(&fx.swap, &claimer),
+        );
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(claimer, 50_000)],
+            Some(proof),
+        );
+        let early = validate_claim(&fx, &tx, hashes[0]);
+        assert!(
+            matches!(
+                early,
+                Err(Error::L1Proof(l1_proof::Error::NotEnoughConfirmations {
+                    confirmations: 1,
+                    required: 2
+                }))
+            ),
+            "one confirmation must not satisfy two, got {early:?}"
+        );
+        assert!(validate_claim(&fx, &tx, hashes[2]).is_ok());
+        let unknown = validate_claim(
+            &fx,
+            &tx,
+            bitcoin::BlockHash::from_byte_array([9u8; 32]),
+        );
+        assert!(matches!(
+            unknown,
+            Err(Error::L1Proof(l1_proof::Error::UnknownAnchor(_)))
+        ));
+    }
+
+    #[test]
+    fn block_validation_rejects_proof_for_another_swap() {
+        let fx = swap_fixture(None);
+        let claimer = Address([7u8; 20]);
+        let mut other = fx.swap.clone();
+        other.id = SwapId([99u8; 32]);
+        let (proof, hashes) =
+            install_payment(&fx.state, &fx.env, &l1_payment(&other, &claimer));
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(claimer, 50_000)],
+            Some(proof),
+        );
+        let result = validate_claim(&fx, &tx, hashes[2]);
+        assert!(
+            matches!(
+                result,
+                Err(Error::L1Proof(l1_proof::Error::WrongSwap(_)))
+            ),
+            "proof for another swap must be rejected, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn block_validation_pre_specified_swap_requires_payment_to_recipient() {
+        let recipient = Address([3u8; 20]);
+        let fx = swap_fixture(Some(recipient));
+        let other = Address([4u8; 20]);
+
+        let no_proof = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(recipient, 50_000)],
+            None,
+        );
+        assert!(matches!(
+            validate_claim(&fx, &no_proof, no_anchor()),
+            Err(Error::MissingL1Proof)
+        ));
+
+        let (wrong_proof, hashes) =
+            install_payment(&fx.state, &fx.env, &l1_payment(&fx.swap, &other));
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(recipient, 50_000)],
+            Some(wrong_proof),
+        );
+        assert!(matches!(
+            validate_claim(&fx, &tx, hashes[2]),
+            Err(Error::L1Proof(l1_proof::Error::ClaimerMismatch { .. }))
+        ));
+
+        let fx = swap_fixture(Some(recipient));
+        let (proof, hashes) = install_payment(
+            &fx.state,
+            &fx.env,
+            &l1_payment(&fx.swap, &recipient),
+        );
+        let honest = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(recipient, 50_000)],
+            Some(proof.clone()),
+        );
+        assert!(validate_claim(&fx, &honest, hashes[2]).is_ok());
+        let diverted = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(other, 50_000)],
+            Some(proof),
+        );
+        assert!(matches!(
+            validate_claim(&fx, &diverted, hashes[2]),
+            Err(Error::InvalidTransaction(_))
+        ));
+    }
+
+    #[test]
+    fn mempool_claim_validates_proof_against_tip_anchor() {
+        let fx = swap_fixture(None);
+        let claimer = Address([7u8; 20]);
+        let (proof, hashes) = install_payment(
+            &fx.state,
+            &fx.env,
+            &l1_payment(&fx.swap, &claimer),
+        );
+        {
+            let header = Header {
+                merkle_root: MerkleRoot::from([0; 32]),
+                prev_side_hash: None,
+                prev_main_hash: hashes[2],
+                roots: Vec::new(),
+            };
+            let tip = header.hash();
+            let mut rwtxn = fx.env.write_txn().unwrap();
+            fx.state.headers.put(&mut rwtxn, &tip, &header).unwrap();
+            fx.state.tip.put(&mut rwtxn, &(), &tip).unwrap();
+            rwtxn.commit().unwrap();
+        }
+        assert_eq!(fx.swap.state, SwapState::Pending, "no local fill observed");
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(claimer, 50_000)],
+            Some(proof.clone()),
+        );
+        let rotxn = fx.env.read_txn().unwrap();
+        let result = validate_swap_claim(&fx.state, &rotxn, &tx);
         assert!(
             result.is_ok(),
-            "claim paying the recipient should be accepted, got {result:?}"
+            "mempool must accept a proven claim, got {result:?}"
         );
+
+        let diverted = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(Address([4u8; 20]), 50_000)],
+            Some(proof),
+        );
+        assert!(validate_swap_claim(&fx.state, &rotxn, &diverted).is_err());
     }
 
-    /// A claim of a pre-specified swap that pays the recipient less than the
-    /// swapped amount must be rejected by block validation; otherwise a claimer
-    /// could pay the recipient a token amount and keep the rest of the locked
-    /// value.
-    #[test]
-    fn block_validation_rejects_underpaying_claim() {
-        let (_dir, env, state, swap_id, outpoint, locked_output, recipient) =
-            pre_specified_swap_state();
-
-        let tx = Transaction {
-            inputs: vec![(outpoint, [0u8; 32])].into(),
-            proof: Default::default(),
-            outputs: vec![
-                Output {
-                    address: recipient,
-                    content: OutputContent::Value(sat(1)),
-                },
-                Output {
-                    address: Address([4u8; 20]), // attacker keeps the rest
-                    content: OutputContent::Value(sat(49_999)),
-                },
-            ]
-            .into(),
-            data: TxData::SwapClaim {
-                swap_id: swap_id.0,
-                l2_claimer_address: None,
-                proof_data: None,
-            },
-        };
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim underpaying the recipient should be rejected, got {result:?}"
-        );
-    }
-
+    /// A pre-specified swap already marked `ReadyToClaim` by local monitoring.
     fn ready_swap_state() -> (
         temp_dir::TempDir,
         Env,
@@ -2874,112 +3106,28 @@ mod tests {
         Output,
         Address,
     ) {
-        let (dir, env, state) = test_state();
         let recipient = Address([6u8; 20]);
-        let swap_id = SwapId([11u8; 32]);
-        let outpoint = OutPoint::Regular {
-            txid: Txid([2u8; 32]),
-            vout: 0,
-        };
-        let locked_output = Output {
-            address: recipient,
-            content: OutputContent::SwapPending {
-                value: sat(50_000),
-                swap_id: swap_id.0,
-            },
-        };
-        let mut swap = Swap::new(
-            swap_id,
-            SwapDirection::L2ToL1,
-            ParentChainType::Regtest,
-            SwapTxId::Hash32([0u8; 32]),
-            None,
-            Some(recipient),
-            sat(50_000),
-            "rbtc-recipient".to_string(),
-            sat(40_000),
-            0,
-            None,
-            Some(Address([5u8; 20])),
-        );
+        let SwapFixture {
+            _dir,
+            env,
+            state,
+            mut swap,
+            outpoint,
+            locked_output,
+        } = swap_fixture(Some(recipient));
         swap.state = SwapState::ReadyToClaim;
-
         let mut rwtxn = env.write_txn().unwrap();
         state.save_swap(&mut rwtxn, &swap).unwrap();
-        state
-            .lock_output_to_swap(&mut rwtxn, &outpoint, &swap_id)
-            .unwrap();
         rwtxn.commit().unwrap();
-
-        (dir, env, state, swap_id, outpoint, locked_output, recipient)
-    }
-
-    /// The mempool claim validator must also require the recipient to receive
-    /// the full amount, not merely some output.
-    #[test]
-    fn mempool_claim_rejects_underpayment() {
-        let (_dir, env, state, swap_id, outpoint, locked_output, recipient) =
-            ready_swap_state();
-
-        let tx = Transaction {
-            inputs: vec![(outpoint, [0u8; 32])].into(),
-            proof: Default::default(),
-            outputs: vec![Output {
-                address: recipient,
-                content: OutputContent::Value(sat(10_000)),
-            }]
-            .into(),
-            data: TxData::SwapClaim {
-                swap_id: swap_id.0,
-                l2_claimer_address: None,
-                proof_data: None,
-            },
-        };
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_swap_claim(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "underpaying claim should be rejected by the mempool validator, got {result:?}"
-        );
-    }
-
-    /// A claim that pays the recipient the full amount passes the mempool
-    /// validator.
-    #[test]
-    fn mempool_claim_accepts_full_payment() {
-        let (_dir, env, state, swap_id, outpoint, locked_output, recipient) =
-            ready_swap_state();
-
-        let tx = Transaction {
-            inputs: vec![(outpoint, [0u8; 32])].into(),
-            proof: Default::default(),
-            outputs: vec![Output {
-                address: recipient,
-                content: OutputContent::Value(sat(50_000)),
-            }]
-            .into(),
-            data: TxData::SwapClaim {
-                swap_id: swap_id.0,
-                l2_claimer_address: None,
-                proof_data: None,
-            },
-        };
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_swap_claim(&state, &rotxn, &tx, &filled);
-        assert!(
-            result.is_ok(),
-            "full-amount claim should pass the mempool validator, got {result:?}"
-        );
+        (
+            _dir,
+            env,
+            state,
+            swap.id,
+            outpoint,
+            locked_output,
+            recipient,
+        )
     }
 
     /// Set the tip height, so that `validating_height` reports `height`.
@@ -2993,79 +3141,27 @@ mod tests {
         rwtxn.commit().unwrap();
     }
 
-    /// An open swap (`l2_recipient == None`) whose L1 fill has been detected
-    /// and which is `ReadyToClaim`. `reservation` is an on-chain `SwapAccept`
-    /// binding — `(claimer, accepted_at_height)`.
+    /// An open swap (`l2_recipient == None`). `reservation` is an on-chain
+    /// `SwapAccept` — `(claimer, accepted_at_height)`.
     fn open_swap_state(
         reservation: Option<(Address, u32)>,
     ) -> (temp_dir::TempDir, Env, State, SwapId, OutPoint, Output) {
-        let (dir, env, state) = test_state();
-        let creator = Address([5u8; 20]);
-        let swap_id = SwapId([12u8; 32]);
-        let outpoint = OutPoint::Regular {
-            txid: Txid([3u8; 32]),
-            vout: 0,
-        };
-        let locked_output = Output {
-            address: creator,
-            content: OutputContent::SwapPending {
-                value: sat(50_000),
-                swap_id: swap_id.0,
-            },
-        };
-        let mut swap = Swap::new(
-            swap_id,
-            SwapDirection::L2ToL1,
-            ParentChainType::Regtest,
-            // Non-zero: an L1 fill has been observed for this swap.
-            SwapTxId::Hash32([0xaa; 32]),
-            None,
-            None, // open swap: no recipient fixed at creation
-            sat(50_000),
-            "rbtc-recipient".to_string(),
-            sat(40_000),
-            0,
-            None,
-            Some(creator),
-        );
-        swap.state = SwapState::ReadyToClaim;
-
-        let mut rwtxn = env.write_txn().unwrap();
-        state.save_swap(&mut rwtxn, &swap).unwrap();
-        state
-            .lock_output_to_swap(&mut rwtxn, &outpoint, &swap_id)
-            .unwrap();
+        let SwapFixture {
+            _dir,
+            env,
+            state,
+            swap,
+            outpoint,
+            locked_output,
+        } = swap_fixture(None);
         if let Some((claimer, height)) = reservation {
+            let mut rwtxn = env.write_txn().unwrap();
             state
-                .reserve_swap(&mut rwtxn, &swap_id, claimer, height)
+                .reserve_swap(&mut rwtxn, &swap.id, claimer, height)
                 .unwrap();
+            rwtxn.commit().unwrap();
         }
-        rwtxn.commit().unwrap();
-
-        (dir, env, state, swap_id, outpoint, locked_output)
-    }
-
-    fn open_claim_tx(
-        swap_id: SwapId,
-        outpoint: OutPoint,
-        declared_claimer: Option<Address>,
-        paid_to: Address,
-        paid: bitcoin::Amount,
-    ) -> Transaction {
-        Transaction {
-            inputs: vec![(outpoint, [0u8; 32])].into(),
-            proof: Default::default(),
-            outputs: vec![Output {
-                address: paid_to,
-                content: OutputContent::Value(paid),
-            }]
-            .into(),
-            data: TxData::SwapClaim {
-                swap_id: swap_id.0,
-                l2_claimer_address: declared_claimer,
-                proof_data: None,
-            },
-        }
+        (_dir, env, state, swap.id, outpoint, locked_output)
     }
 
     fn accept_tx(
@@ -3100,199 +3196,45 @@ mod tests {
         (tx, filled)
     }
 
-    /// This is the attack from the bug report: spend an open swap's escrow and
-    /// pay yourself. With no reservation on the swap, no address is entitled to
-    /// it, so the claim is invalid — on the block path, where it counts.
     #[test]
-    fn block_validation_rejects_claim_on_unreserved_open_swap() {
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(None);
-        set_height(&env, &state, 10);
-        let attacker = Address([4u8; 20]);
-
-        let tx = open_claim_tx(
-            swap_id,
-            outpoint,
-            Some(attacker),
-            attacker,
-            sat(50_000),
-        );
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim on an unreserved open swap must be rejected, got {result:?}"
-        );
-    }
-
-    /// The same attack against a swap someone else reserved: declaring your own
-    /// address no longer helps, because the entitled address comes from the
-    /// chain, not from the claim.
-    #[test]
-    fn block_validation_rejects_claim_paying_attacker_over_reserver() {
+    fn block_validation_pays_the_prover_even_when_another_reserved() {
         let reserver = Address([7u8; 20]);
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(Some((reserver, 10)));
-        set_height(&env, &state, 12);
-        let attacker = Address([4u8; 20]);
-
-        let tx = open_claim_tx(
-            swap_id,
-            outpoint,
-            Some(attacker),
-            attacker,
-            sat(50_000),
-        );
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
+        let payer = Address([9u8; 20]);
+        let fx = {
+            let (dir, env, state, _swap_id, outpoint, locked_output) =
+                open_swap_state(Some((reserver, 10)));
+            let rotxn = env.read_txn().unwrap();
+            let swap =
+                state.get_swap(&rotxn, &SwapId([8u8; 32])).unwrap().unwrap();
+            drop(rotxn);
+            SwapFixture {
+                _dir: dir,
+                env,
+                state,
+                swap,
+                outpoint,
+                locked_output,
+            }
         };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim paying anyone but the reserver must be rejected, got {result:?}"
+        set_height(&fx.env, &fx.state, 12);
+        let (proof, hashes) =
+            install_payment(&fx.state, &fx.env, &l1_payment(&fx.swap, &payer));
+        let to_payer = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(payer, 50_000)],
+            Some(proof.clone()),
         );
-    }
-
-    /// Paying the reserver a token amount and keeping the rest is the same
-    /// theft with an extra output.
-    #[test]
-    fn block_validation_rejects_claim_underpaying_reserver() {
-        let reserver = Address([7u8; 20]);
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(Some((reserver, 10)));
-        set_height(&env, &state, 12);
-
-        let tx =
-            open_claim_tx(swap_id, outpoint, Some(reserver), reserver, sat(1));
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim underpaying the reserver must be rejected, got {result:?}"
+        assert!(validate_claim(&fx, &to_payer, hashes[2]).is_ok());
+        let to_reserver = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(reserver, 50_000)],
+            Some(proof),
         );
-    }
-
-    /// The honest claim: the reserver takes the escrow they paid for on L1.
-    #[test]
-    fn block_validation_accepts_claim_paying_reserver() {
-        let reserver = Address([7u8; 20]);
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(Some((reserver, 10)));
-        set_height(&env, &state, 12);
-
-        let tx = open_claim_tx(
-            swap_id,
-            outpoint,
-            Some(reserver),
-            reserver,
-            sat(50_000),
-        );
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            result.is_ok(),
-            "reserver's claim should pass block validation, got {result:?}"
-        );
-    }
-
-    /// A claim omitting `l2_claimer_address` entirely still has to pay the
-    /// reserver — the field is advisory now, not the source of truth.
-    #[test]
-    fn block_validation_accepts_claim_paying_reserver_without_declaration() {
-        let reserver = Address([7u8; 20]);
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(Some((reserver, 10)));
-        set_height(&env, &state, 12);
-
-        let tx = open_claim_tx(swap_id, outpoint, None, reserver, sat(50_000));
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            result.is_ok(),
-            "undeclared claim paying the reserver should pass, got {result:?}"
-        );
-    }
-
-    /// Once the reservation lapses the escrow is unassigned again, so the old
-    /// reserver cannot claim on the strength of an expired hold.
-    #[test]
-    fn block_validation_rejects_claim_after_reservation_lapses() {
-        let reserver = Address([7u8; 20]);
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(Some((reserver, 10)));
-        let window = ParentChainType::Regtest.accept_expiration_blocks();
-        set_height(&env, &state, 10 + window);
-
-        let tx = open_claim_tx(
-            swap_id,
-            outpoint,
-            Some(reserver),
-            reserver,
-            sat(50_000),
-        );
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "claim on a lapsed reservation must be rejected, got {result:?}"
-        );
-    }
-
-    /// The mempool inherits the consensus rule, so the two paths cannot
-    /// disagree about who gets paid.
-    #[test]
-    fn mempool_rejects_claim_on_unreserved_open_swap() {
-        let (_dir, env, state, swap_id, outpoint, locked_output) =
-            open_swap_state(None);
-        set_height(&env, &state, 10);
-        let attacker = Address([4u8; 20]);
-
-        let tx = open_claim_tx(
-            swap_id,
-            outpoint,
-            Some(attacker),
-            attacker,
-            sat(50_000),
-        );
-        let filled = FilledTransaction {
-            spent_utxos: vec![locked_output],
-            transaction: tx.clone(),
-        };
-
-        let rotxn = env.read_txn().unwrap();
-        let result = validate_swap_claim(&state, &rotxn, &tx, &filled);
-        assert!(
-            matches!(result, Err(Error::InvalidTransaction(_))),
-            "mempool must reject an unreserved open claim, got {result:?}"
-        );
+        assert!(validate_claim(&fx, &to_reserver, hashes[2]).is_err());
     }
 
     #[test]
@@ -3303,7 +3245,13 @@ mod tests {
 
         let (tx, filled) = accept_tx(swap_id, claimer, claimer);
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(result.is_ok(), "valid accept should pass, got {result:?}");
     }
 
@@ -3318,7 +3266,13 @@ mod tests {
 
         let (tx, filled) = accept_tx(swap_id, claimer, someone_else);
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "accept without an input from the claimer must be rejected, got {result:?}"
@@ -3336,7 +3290,13 @@ mod tests {
 
         let (tx, filled) = accept_tx(swap_id, second, second);
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "second accept during a live reservation must be rejected, got {result:?}"
@@ -3356,7 +3316,13 @@ mod tests {
 
         let (tx, filled) = accept_tx(swap_id, second, second);
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(
             result.is_ok(),
             "accept after the window should pass, got {result:?}"
@@ -3373,7 +3339,13 @@ mod tests {
 
         let (tx, filled) = accept_tx(swap_id, claimer, claimer);
         let rotxn = env.read_txn().unwrap();
-        let result = validate_block_transaction(&state, &rotxn, &tx, &filled);
+        let result = validate_block_transaction(
+            &state,
+            &rotxn,
+            &tx,
+            &filled,
+            no_anchor(),
+        );
         assert!(
             matches!(result, Err(Error::InvalidTransaction(_))),
             "accepting a pre-specified swap must be rejected, got {result:?}"
@@ -3390,7 +3362,7 @@ mod tests {
     ) -> (Transaction, FilledTransaction) {
         let sender = Address([12u8; 20]);
         let recipient = Address([13u8; 20]);
-        let l1_recipient_address = "rbtc-recipient".to_string();
+        let l1_recipient_address = L1_RECIPIENT.to_string();
         let l1_amount = sat(40_000);
         let swap_id = SwapId::from_l2_to_l1(
             &l1_recipient_address,
@@ -3442,6 +3414,60 @@ mod tests {
             transaction: tx.clone(),
         };
         (tx, filled)
+    }
+
+    #[test]
+    fn swap_create_rejects_other_chain_and_bad_recipient() {
+        let (_dir, env, state) = test_state();
+        let rotxn = env.read_txn().unwrap();
+
+        let (mut tx, _) = swap_create_tx(10_000, 10_000, 500);
+        let TxData::SwapCreate { parent_chain, .. } = &mut tx.data else {
+            unreachable!()
+        };
+        *parent_chain = ParentChainType::Signet;
+        let filled = FilledTransaction {
+            spent_utxos: vec![Output {
+                address: Address([12u8; 20]),
+                content: OutputContent::Value(sat(11_000)),
+            }],
+            transaction: tx.clone(),
+        };
+        let result = validate_swap_create(&state, &rotxn, &tx, &filled);
+        assert!(
+            matches!(result, Err(Error::InvalidTransaction(ref msg)) if msg.contains("must target")),
+            "a swap to another chain must be rejected, got {result:?}"
+        );
+
+        let (mut tx, _) = swap_create_tx(10_000, 10_000, 500);
+        let TxData::SwapCreate {
+            l1_recipient_address,
+            swap_id,
+            ..
+        } = &mut tx.data
+        else {
+            unreachable!()
+        };
+        *l1_recipient_address = "not-an-address".to_string();
+        *swap_id = SwapId::from_l2_to_l1(
+            "not-an-address",
+            sat(40_000),
+            &Address([12u8; 20]),
+            Some(&Address([13u8; 20])),
+        )
+        .0;
+        let filled = FilledTransaction {
+            spent_utxos: vec![Output {
+                address: Address([12u8; 20]),
+                content: OutputContent::Value(sat(11_000)),
+            }],
+            transaction: tx.clone(),
+        };
+        let result = validate_swap_create(&state, &rotxn, &tx, &filled);
+        assert!(
+            matches!(result, Err(Error::InvalidTransaction(ref msg)) if msg.contains("not a valid")),
+            "bad recipient must be rejected, got {result:?}"
+        );
     }
 
     /// A `SwapCreate` that declares an `l2_amount` larger than the value it
@@ -3520,5 +3546,210 @@ mod tests {
             state.get_swap(&rwtxn, &swap_id).unwrap().is_none(),
             "swap should be gone after rollback deletion"
         );
+    }
+
+    /// Serve JSON-RPC responses for `respond(method)` on a local port
+    fn serve_l1_rpc(
+        respond: impl Fn(&str) -> serde_json::Value + Send + 'static,
+    ) -> anyhow::Result<RpcConfig> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let serve = move || -> anyhow::Result<()> {
+            for stream in listener.incoming() {
+                let mut reader = std::io::BufReader::new(stream?);
+                let mut content_length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 2 {
+                    if let Some(len) =
+                        line.to_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = len.trim().parse()?;
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body)?;
+                let request: serde_json::Value = serde_json::from_slice(&body)?;
+                let method = request["method"].as_str().unwrap_or_default();
+                let response = serde_json::json!({ "result": respond(method) })
+                    .to_string();
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{response}",
+                    response.len(),
+                )?;
+            }
+            Ok(())
+        };
+        std::thread::spawn(serve);
+        Ok(RpcConfig {
+            url,
+            user: String::new(),
+            password: String::new(),
+        })
+    }
+
+    /// Look for an L1 payment of `swap`, on an L1 node with one payment that
+    /// has the output `commitment`
+    fn detect_payment(
+        l2_recipient: Option<Address>,
+        commitment: Option<bitcoin::ScriptBuf>,
+    ) -> anyhow::Result<Swap> {
+        let SwapFixture {
+            _dir,
+            env,
+            state,
+            mut swap,
+            ..
+        } = swap_fixture(l2_recipient);
+        let mut vout = vec![serde_json::json!({
+            "value": swap.l1_amount.to_btc(),
+            "scriptPubKey": { "address": L1_RECIPIENT },
+        })];
+        if let Some(script) = commitment {
+            vout.push(serde_json::json!({
+                "value": 0.0,
+                "scriptPubKey": { "hex": const_hex::encode(script.as_bytes()) },
+            }));
+        }
+        let rpc_config = serve_l1_rpc(move |method| match method {
+            "listunspent" => serde_json::json!([{ "txid": L1_TXID }]),
+            "getblockchaininfo" => serde_json::json!({ "blocks": 122 }),
+            "getrawtransaction" => serde_json::json!({
+                "txid": L1_TXID,
+                "confirmations": 3,
+                "vout": vout,
+                "vin": [],
+            }),
+            _ => serde_json::Value::Null,
+        })?;
+        let mut rwtxn = env.write_txn()?;
+        let _: bool = query_and_update_swap(
+            &state,
+            &mut rwtxn,
+            &rpc_config,
+            &mut swap,
+            BlockHash([0; 32]),
+            7,
+        )?;
+        Ok(swap)
+    }
+
+    const L1_TXID: &str =
+        "27913e0cc735dbbcad1357df28503a071ca190ea325f115826fea214be5baace";
+
+    #[test]
+    fn detection_records_a_payment_that_commits_to_the_swap()
+    -> anyhow::Result<()> {
+        let claimer = Address([7; 20]);
+        let commitment =
+            l1_proof::commitment_script_for(&SwapId([8; 32]), &claimer);
+        let swap = detect_payment(None, Some(commitment))?;
+        assert_eq!(swap.state, SwapState::ReadyToClaim);
+        assert_eq!(swap.l1_txid.to_hex(), L1_TXID);
+        assert_eq!(swap.l2_claimer_address, Some(claimer));
+        Ok(())
+    }
+
+    #[test]
+    fn detection_ignores_a_payment_that_cannot_claim_the_swap()
+    -> anyhow::Result<()> {
+        let claimer = Address([7; 20]);
+        let recipient = Address([3; 20]);
+        let commit = |swap_id| {
+            Some(l1_proof::commitment_script_for(&SwapId(swap_id), &claimer))
+        };
+        for (l2_recipient, commitment) in [
+            (None, None),
+            (None, commit([99; 32])),
+            (Some(recipient), commit([8; 32])),
+        ] {
+            let swap = detect_payment(l2_recipient, commitment)?;
+            assert_eq!(swap.state, SwapState::Pending);
+            assert_eq!(swap.l1_txid, SwapTxId::Hash32([0; 32]));
+            assert_eq!(swap.l2_claimer_address, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_does_not_depend_on_the_local_l1_progress() -> anyhow::Result<()> {
+        for swap_state in [
+            SwapState::Pending,
+            SwapState::WaitingConfirmations(1, 2),
+            SwapState::ReadyToClaim,
+        ] {
+            let mut fx = swap_fixture(None);
+            fx.swap.state = swap_state.clone();
+            fx.swap.expires_at_height = Some(50);
+            let mut rwtxn = fx.env.write_txn()?;
+            fx.state.save_swap(&mut rwtxn, &fx.swap)?;
+
+            let connect_height = |rwtxn: &mut RwTxn, height| {
+                process_coinshift_transactions(
+                    &fx.state,
+                    rwtxn,
+                    height,
+                    BlockHash([0; 32]),
+                    None,
+                )
+            };
+            let () = connect_height(&mut rwtxn, 49)?;
+            assert_eq!(
+                fx.state.is_output_locked_to_swap(&rwtxn, &fx.outpoint)?,
+                Some(fx.swap.id)
+            );
+            let () = connect_height(&mut rwtxn, 50)?;
+            assert_eq!(
+                fx.state.is_output_locked_to_swap(&rwtxn, &fx.outpoint)?,
+                None
+            );
+            let () = disconnect_expired_swaps(&fx.state, &mut rwtxn, 50)?;
+            assert_eq!(
+                fx.state.is_output_locked_to_swap(&rwtxn, &fx.outpoint)?,
+                Some(fx.swap.id)
+            );
+            assert_eq!(
+                fx.state
+                    .get_swap(&rwtxn, &fx.swap.id)?
+                    .map(|swap| swap.state),
+                Some(swap_state)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn connect_records_the_proven_payment() -> anyhow::Result<()> {
+        let fx = swap_fixture(None);
+        let claimer = Address([7; 20]);
+        let payment = l1_payment(&fx.swap, &claimer);
+        let (proof, _) = install_payment(&fx.state, &fx.env, &payment);
+        let tx = claim_tx(
+            fx.swap.id,
+            fx.outpoint,
+            None,
+            vec![(claimer, 50_000)],
+            Some(proof),
+        );
+        let txid = tx.txid();
+        let filled = FilledTransaction {
+            spent_utxos: vec![fx.locked_output.clone()],
+            transaction: tx,
+        };
+        let mut rwtxn = fx.env.write_txn()?;
+        let () =
+            connect_block_transaction(&fx.state, &mut rwtxn, &filled, txid, 5)?;
+        let swap = fx
+            .state
+            .get_swap(&rwtxn, &fx.swap.id)?
+            .ok_or_else(|| anyhow::anyhow!("no swap"))?;
+        assert_eq!(swap.state, SwapState::Completed);
+        assert_eq!(swap.l1_txid.to_hex(), payment.compute_txid().to_string());
+        assert_eq!(swap.l2_claimer_address, Some(claimer));
+        Ok(())
     }
 }

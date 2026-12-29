@@ -223,8 +223,8 @@ pub enum Command {
     Stop,
     /// Accept an open swap for your L2 address, on chain.
     ///
-    /// Do this BEFORE the L1 payment: the reservation gives you the escrow.
-    /// Anyone who watches can front-run a reservation after the payment.
+    /// Do this BEFORE the L1 payment: the reservation keeps a second claimer
+    /// from an L1 payment for the same swap.
     AcceptSwap {
         #[arg(long, value_parser = parse_swap_id)]
         swap_id: SwapId,
@@ -241,12 +241,16 @@ pub enum Command {
         swap_id: SwapId,
     },
     /// Claim a swap after its L1 transaction has the required confirmations.
-    /// Open swaps need l2_claimer_address.
+    /// The escrow goes to the L2 address that the L1 transaction commits to.
     ClaimSwap {
         #[arg(long, value_parser = parse_swap_id)]
         swap_id: SwapId,
         #[arg(long)]
         l2_claimer_address: Option<Address>,
+        /// Hex-encoded L1 payment proof. By default, the configured L1 node
+        /// gives the proof.
+        #[arg(long)]
+        l1_proof: Option<String>,
     },
     /// Create an L2 to L1 swap. With no l2_recipient, anyone can fill it.
     CreateSwap {
@@ -275,6 +279,14 @@ pub enum Command {
         #[arg(long, value_parser = parse_swap_id)]
         swap_id: SwapId,
     },
+    /// Show the hex-encoded data of the OP_RETURN output that the L1 payment of
+    /// a swap must have. A payment without this output cannot claim the swap.
+    L1PaymentCommitment {
+        #[arg(long, value_parser = parse_swap_id)]
+        swap_id: SwapId,
+        #[arg(long)]
+        l2_claimer_address: Address,
+    },
     /// List all swaps
     ListSwaps,
     /// List swaps for a recipient address
@@ -296,8 +308,8 @@ pub enum Command {
         #[arg(long, default_value = "")]
         password: String,
     },
-    /// Set the L1 txid and confirmations of a swap. Open swaps need
-    /// l2_claimer_address.
+    /// Set the L1 txid and confirmations of a swap. claim-swap gets the L1
+    /// payment proof for this txid.
     UpdateSwapL1Txid {
         #[arg(long, value_parser = parse_swap_id)]
         swap_id: SwapId,
@@ -564,9 +576,11 @@ where
         Command::ClaimSwap {
             swap_id,
             l2_claimer_address,
+            l1_proof,
         } => {
-            let txid =
-                rpc_client.claim_swap(swap_id, l2_claimer_address).await?;
+            let txid = rpc_client
+                .claim_swap(swap_id, l2_claimer_address, l1_proof)
+                .await?;
             format!("Swap claimed: txid={txid}")
         }
         Command::CreateSwap {
@@ -603,6 +617,14 @@ where
         Command::GetSwapStatus { swap_id } => {
             let status = rpc_client.get_swap_status(swap_id).await?;
             serde_json::to_string_pretty(&status)?
+        }
+        Command::L1PaymentCommitment {
+            swap_id,
+            l2_claimer_address,
+        } => {
+            rpc_client
+                .l1_payment_commitment(swap_id, l2_claimer_address)
+                .await?
         }
         Command::ListSwaps => {
             let swaps = rpc_client.list_swaps().await?;

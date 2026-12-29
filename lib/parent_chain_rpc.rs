@@ -9,7 +9,10 @@ use serde_json::json;
 use std::{path::Path, time::Duration};
 use thiserror::Error;
 
-use crate::types::ParentChainType;
+use crate::{
+    state::l1_proof::{self, L1PaymentProof},
+    types::{Address, ParentChainType, SwapId},
+};
 
 /// Convert a Bitcoin Core-style RPC `vout.value` (BTC as `f64`) to satoshis.
 ///
@@ -34,6 +37,8 @@ pub fn btc_rpc_value_to_sats(value: f64) -> Option<u64> {
 pub enum Error {
     #[error("HTTP request error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("Invalid hex in response")]
+    Hex(#[from] const_hex::FromHexError),
     #[error("JSON parsing error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("RPC error: {0}")]
@@ -94,6 +99,20 @@ pub struct Vout {
 pub struct ScriptPubKey {
     pub address: Option<String>,
     pub addresses: Option<Vec<String>>,
+    pub hex: Option<String>,
+}
+
+impl TransactionInfo {
+    /// Swap and L2 claimer that the transaction commits to
+    pub fn swap_commitment(&self) -> Option<(SwapId, Address)> {
+        self.vout.iter().find_map(|vout| {
+            let script_bytes =
+                const_hex::decode(vout.script_pub_key.hex.as_ref()?).ok()?;
+            l1_proof::parse_commitment(bitcoin::Script::from_bytes(
+                &script_bytes,
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +140,7 @@ impl ParentChainRpcClient {
         Self { config, client }
     }
 
-    fn call<T: for<'de> Deserialize<'de>>(
+    pub(crate) fn call<T: for<'de> Deserialize<'de>>(
         &self,
         method: &str,
         params: serde_json::Value,
@@ -271,6 +290,22 @@ impl ParentChainRpcClient {
         result
     }
 
+    /// Get the proof of an L1 payment for a `SwapClaim`. The node needs
+    /// `-txindex` if the outputs of the payment are spent.
+    pub fn get_l1_payment_proof(
+        &self,
+        txid: &str,
+    ) -> Result<L1PaymentProof, Error> {
+        let merkle_block: String =
+            self.call("gettxoutproof", json!([[txid]]))?;
+        let raw_tx: String =
+            self.call("getrawtransaction", json!([txid, false]))?;
+        Ok(L1PaymentProof::new(
+            const_hex::decode(merkle_block)?,
+            const_hex::decode(raw_tx)?,
+        ))
+    }
+
     /// Get confirmations for a transaction by ID
     pub fn get_transaction_confirmations(
         &self,
@@ -319,9 +354,8 @@ impl ParentChainRpcClient {
         Ok(blocks as u32)
     }
 
-    /// Get the chain name from getblockchaininfo (e.g. "signet", "main", "testnet4", "test4").
-    /// Used to detect if the node is Bitcoin Signet or Bitcoin Cash testnet4.
-    /// Some BCH nodes report "test4" instead of "testnet4".
+    /// Get the chain name from getblockchaininfo (e.g. "signet", "main", "regtest").
+    /// Used to detect the chain of the node.
     pub fn get_blockchain_chain_name(&self) -> Result<String, Error> {
         let info: serde_json::Value =
             self.call("getblockchaininfo", json!([]))?;
@@ -445,34 +479,25 @@ struct LocalRpcConfigFile {
 /// Predefined L1 configs that Coinshift supports. Users may only use these;
 /// adding new nodes requires a new Coinshift release.
 pub fn supported_l1_configs() -> Vec<(ParentChainType, RpcConfig)> {
-    vec![
-        (
-            ParentChainType::Signet,
-            RpcConfig {
-                url: "http://localhost:38332".to_string(),
-                user: "user".to_string(),
-                password: "password".to_string(),
-            },
-        ),
-        (
-            ParentChainType::BCH,
-            RpcConfig {
-                url: "http://173.230.135.236:28332".to_string(),
-                user: "user".to_string(),
-                password: "password".to_string(),
-            },
-        ),
+    [
+        ParentChainType::BTC,
+        ParentChainType::Regtest,
+        ParentChainType::Signet,
     ]
+    .into_iter()
+    .map(|parent_chain| {
+        let rpc_config = RpcConfig {
+            url: parent_chain.default_rpc_url_hint().to_owned(),
+            user: "user".to_owned(),
+            password: "password".to_owned(),
+        };
+        (parent_chain, rpc_config)
+    })
+    .collect()
 }
 
-/// Parent chain types that are allowed for L1 config (and swap creation).
-pub fn supported_l1_parent_chain_types() -> &'static [ParentChainType] {
-    use ParentChainType::{BCH, Signet};
-    &[Signet, BCH]
-}
-
-/// Detect whether the node at the given config is Bitcoin Signet or Bitcoin Cash testnet4
-/// by calling getblockchaininfo and checking the "chain" field.
+/// Detect the chain of the node at the given config, with the "chain" field of
+/// getblockchaininfo.
 /// Returns the detected chain type and the raw "chain" string from the node.
 pub fn detect_chain_type(
     config: &RpcConfig,
@@ -480,8 +505,9 @@ pub fn detect_chain_type(
     let client = ParentChainRpcClient::new(config.clone());
     let chain = client.get_blockchain_chain_name()?;
     let detected = match chain.as_str() {
+        "main" => ParentChainType::BTC,
+        "regtest" => ParentChainType::Regtest,
         "signet" => ParentChainType::Signet,
-        "testnet4" | "test4" => ParentChainType::BCH,
         _ => {
             return Err(Error::ChainMismatch {
                 expected: ParentChainType::Signet, // arbitrary for this error
@@ -553,21 +579,25 @@ pub fn write_l1_config_file(
     Ok(())
 }
 
-/// Validate the L1 config file: every entry must be one of the supported predefined configs,
-/// and each node must report the expected chain (Signet or testnet4). Call before app start.
-pub fn validate_l1_config_file(path: &Path) -> Result<(), Error> {
+/// Validate the entry for `parent_chain` in the L1 config file: it must be the
+/// predefined config, and the node must report the expected chain. Call before
+/// app start.
+pub fn validate_l1_config_file(
+    path: &Path,
+    parent_chain: ParentChainType,
+) -> Result<(), Error> {
     let file_content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return Ok(()), // no file or unreadable: no config to validate
     };
-    let configs: std::collections::HashMap<
+    let mut configs: std::collections::HashMap<
         ParentChainType,
         LocalRpcConfigFile,
     > = match serde_json::from_str(&file_content) {
         Ok(c) => c,
         Err(_) => return Ok(()), // invalid JSON: will be overwritten when user saves
     };
-    for (parent_chain, local) in configs {
+    if let Some(local) = configs.remove(&parent_chain) {
         let rpc = RpcConfig {
             url: local.url,
             user: local.user,
@@ -619,6 +649,7 @@ pub fn get_rpc_config(_parent_chain: ParentChainType) -> Option<RpcConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Network;
 
     /// Truncating `as u64` after `* 1e8` is the bug this helper replaces.
     fn truncating_cast_sats(value: f64) -> u64 {
@@ -704,19 +735,19 @@ mod tests {
     }
 
     #[test]
-    fn supported_l1_configs_has_signet_and_bch() {
-        let configs = supported_l1_configs();
-        assert_eq!(configs.len(), 2);
-        let (signet, bch): (Option<_>, Option<_>) = (
-            configs.iter().find(|(c, _)| *c == ParentChainType::Signet),
-            configs.iter().find(|(c, _)| *c == ParentChainType::BCH),
-        );
-        assert!(signet.is_some());
-        assert!(bch.is_some());
-        assert_eq!(signet.unwrap().1.url, "http://localhost:38332");
-        assert_eq!(signet.unwrap().1.user, "user");
-        assert_eq!(signet.unwrap().1.password, "password");
-        assert_eq!(bch.unwrap().1.url, "http://173.230.135.236:28332");
+    fn each_network_has_a_supported_l1_config() {
+        for (network, url) in [
+            (Network::Betanet, "http://localhost:8332"),
+            (Network::Regtest, "http://localhost:18443"),
+            (Network::Signet, "http://localhost:38332"),
+        ] {
+            let parent_chain = ParentChainType::for_network(network);
+            let (_, rpc_config) = supported_l1_configs()
+                .into_iter()
+                .find(|(chain, _)| *chain == parent_chain)
+                .unwrap();
+            assert_eq!(rpc_config.url, url);
+        }
     }
 
     #[test]
@@ -737,7 +768,7 @@ mod tests {
     #[test]
     fn validate_l1_config_file_empty_or_missing_ok() {
         let path = Path::new("/nonexistent/l1_rpc_configs.json");
-        assert!(validate_l1_config_file(path).is_ok());
+        assert!(validate_l1_config_file(path, ParentChainType::Signet).is_ok());
     }
 
     #[test]
@@ -748,8 +779,11 @@ mod tests {
             "Signet": { "url": "http://custom:38332", "user": "u", "password": "p" }
         });
         std::fs::write(&path, configs.to_string()).unwrap();
-        let result = validate_l1_config_file(&path);
+        let result = validate_l1_config_file(&path, ParentChainType::Signet);
+        let other_chain =
+            validate_l1_config_file(&path, ParentChainType::Regtest);
         drop(std::fs::remove_file(&path)); // best-effort cleanup
         assert!(matches!(result, Err(Error::UnsupportedL1Config)));
+        assert!(other_chain.is_ok());
     }
 }

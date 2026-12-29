@@ -603,12 +603,16 @@ pub mod coinshift {
         async fn cancel_swap(&self, swap_id: SwapId) -> RpcResult<()>;
 
         /// Claim a swap after its L1 transaction has the required
-        /// confirmations. Open swaps need `l2_claimer_address`.
+        /// confirmations. The escrow goes to the L2 address that the L1
+        /// transaction commits to; `l2_claimer_address` must be that address.
+        /// `l1_proof` is a hex-encoded borsh `L1PaymentProof`. By default, the
+        /// configured L1 node gives the proof.
         #[method(name = "claim_swap")]
         async fn claim_swap(
             &self,
             swap_id: SwapId,
             l2_claimer_address: Option<Address>,
+            l1_proof: Option<String>,
         ) -> RpcResult<Txid>;
 
         /// Create an L2 to L1 swap. With no `l2_recipient`, anyone can fill
@@ -636,6 +640,16 @@ pub mod coinshift {
             swap_id: SwapId,
         ) -> RpcResult<Option<Swap>>;
 
+        /// Get the hex-encoded data of the `OP_RETURN` output that the L1
+        /// payment must have. It commits the payment to the swap and to
+        /// the L2 address that gets the escrow.
+        #[method(name = "l1_payment_commitment")]
+        async fn l1_payment_commitment(
+            &self,
+            swap_id: SwapId,
+            l2_claimer_address: Address,
+        ) -> RpcResult<String>;
+
         /// List all swaps
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "list_swaps")]
@@ -661,8 +675,8 @@ pub mod coinshift {
         #[method(name = "reconstruct_swaps")]
         async fn reconstruct_swaps(&self) -> RpcResult<u32>;
 
-        /// Set the L1 txid of a swap. For open swaps, the claim is only valid
-        /// for `l2_claimer_address`.
+        /// Set the L1 txid of a swap. `claim_swap` gets the L1 payment proof
+        /// for this txid.
         #[method(name = "update_swap_l1_txid")]
         async fn update_swap_l1_txid(
             &self,

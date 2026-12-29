@@ -5,7 +5,7 @@ use std::{
 };
 
 use clap::Parser as _;
-use coinshift::{parent_chain_rpc, types::ParentChainType};
+use coinshift::parent_chain_rpc;
 use futures::StreamExt as _;
 use mimalloc::MiMalloc;
 use tokio::signal::ctrl_c;
@@ -223,58 +223,28 @@ fn l1_config_path() -> PathBuf {
         .join("l1_rpc_configs.json")
 }
 
-fn write_l1_config_from_flags(
-    l1_signet: bool,
-    l1_bch_testnet4: bool,
-) -> anyhow::Result<()> {
-    let path = l1_config_path();
-    let mut chains = Vec::new();
-    if l1_signet {
-        chains.push(ParentChainType::Signet);
-    }
-    if l1_bch_testnet4 {
-        chains.push(ParentChainType::BCH);
-    }
-    parent_chain_rpc::write_l1_config_file(&path, &chains)?;
-    Ok(())
-}
-
 fn main() -> anyhow::Result<()> {
     // Configure the allocator before Tokio spins up worker threads.
     configure_mimalloc();
     let cli = cli::Cli::parse();
 
     // Handle init subcommand: write L1 config and exit
-    if let Some(cli::AppSubcommand::Init {
-        l1_signet,
-        l1_bch_testnet4,
-    }) = &cli.command
-    {
+    if let Some(cli::AppSubcommand::Init { l1_chains }) = &cli.command {
         let path = l1_config_path();
-        let mut chains = Vec::new();
-        if *l1_signet {
-            chains.push(ParentChainType::Signet);
-        }
-        if *l1_bch_testnet4 {
-            chains.push(ParentChainType::BCH);
-        }
+        let chains = l1_chains.parent_chains();
         parent_chain_rpc::write_l1_config_file(&path, &chains)?;
         tracing_subscriber::fmt()
             .with_writer(std::io::stdout)
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
             .with_target(false)
             .init();
-        tracing::info!(
-            "L1 config written to {} (Signet: {}, BCH Testnet4: {})",
-            path.display(),
-            l1_signet,
-            l1_bch_testnet4
-        );
+        tracing::info!(path = %path.display(), ?chains, "Wrote L1 config");
         return Ok(());
     }
 
-    if cli.run.l1_signet || cli.run.l1_bch_testnet4 {
-        write_l1_config_from_flags(cli.run.l1_signet, cli.run.l1_bch_testnet4)?;
+    let l1_chains = cli.run.l1_chains.parent_chains();
+    if !l1_chains.is_empty() {
+        parent_chain_rpc::write_l1_config_file(&l1_config_path(), &l1_chains)?;
     }
     let config = cli.run.get_config()?;
     let (line_buffer, _rolling_log_guard) = set_tracing_subscriber(

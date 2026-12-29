@@ -11,6 +11,8 @@ use poll_promise::Promise;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::gui::util::parent_chain_label;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct RpcConfig {
     url: String,
@@ -36,28 +38,17 @@ pub struct L1Config {
     status_promise: Option<Promise<anyhow::Result<u64>>>,
 }
 
-impl Default for L1Config {
-    fn default() -> Self {
-        let supported = parent_chain_rpc::supported_l1_parent_chain_types();
-        let first = supported
-            .first()
-            .copied()
-            .unwrap_or(ParentChainType::Signet);
-        Self {
-            selected_parent_chain: first,
+impl L1Config {
+    pub fn new(ctx: &egui::Context, parent_chain: ParentChainType) -> Self {
+        let mut config = Self {
+            selected_parent_chain: parent_chain,
             rpc_url: String::new(),
             rpc_user: String::new(),
             rpc_password: String::new(),
             configs: HashMap::new(),
             connection_status: Arc::new(Mutex::new(ConnectionStatus::Unknown)),
             status_promise: None,
-        }
-    }
-}
-
-impl L1Config {
-    pub fn new(ctx: &egui::Context) -> Self {
-        let mut config = Self::default();
+        };
         config.load(ctx);
         config
     }
@@ -142,13 +133,6 @@ impl L1Config {
         if !config.url.is_empty() {
             self.check_connection(&config.url, &config.user, &config.password);
         }
-    }
-
-    fn load_selected_chain_config(&mut self) {
-        self.load_predefined_for_selected();
-        // Reset connection status when switching chains
-        *self.connection_status.lock().unwrap() = ConnectionStatus::Unknown;
-        self.status_promise = None;
     }
 
     fn check_connection(&mut self, url: &str, user: &str, password: &str) {
@@ -282,41 +266,10 @@ impl L1Config {
         // Parent chain selection (only supported options)
         ui.horizontal(|ui| {
             ui.label("Parent Chain:");
-            let previous_chain = self.selected_parent_chain;
-            let supported = parent_chain_rpc::supported_l1_parent_chain_types();
-            let label = match self.selected_parent_chain {
-                ParentChainType::Signet => "Bitcoin Signet (sBTC)",
-                ParentChainType::BCH => "Bitcoin Cash Testnet 4 (BCH)",
-                _ => "Select network",
-            };
+            let label = parent_chain_label(self.selected_parent_chain);
             ComboBox::from_id_salt("l1_config_parent_chain")
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for chain in supported {
-                        let option_label = match chain {
-                            ParentChainType::Signet => "Bitcoin Signet (sBTC)",
-                            ParentChainType::BCH => {
-                                "Bitcoin Cash Testnet 4 (BCH)"
-                            }
-                            _ => continue,
-                        };
-                        ui.selectable_value(
-                            &mut self.selected_parent_chain,
-                            *chain,
-                            option_label,
-                        );
-                    }
-                });
-
-            // Load config when parent chain changes
-            if previous_chain != self.selected_parent_chain {
-                tracing::info!(
-                    from = ?previous_chain,
-                    to = ?self.selected_parent_chain,
-                    "L1 Config: parent chain changed"
-                );
-                self.load_selected_chain_config();
-            }
+                .selected_text(&label)
+                .show_ui(ui, |ui| ui.selectable_label(true, &label));
         });
 
         ui.add_space(10.0);

@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{Arg, Parser, Subcommand};
-use coinshift::types::{Network, THIS_SIDECHAIN};
+use coinshift::types::{Network, ParentChainType, THIS_SIDECHAIN};
 
 use crate::util::saturating_pred_level;
 
@@ -181,16 +181,39 @@ impl clap::Args for DatadirArg {
 /// Optional subcommand: init writes L1 config and exits.
 #[derive(Clone, Debug, Subcommand)]
 pub(super) enum AppSubcommand {
-    /// Write L1 RPC config (Bitcoin Signet and/or Bitcoin Cash Testnet4) and exit.
+    /// Write L1 RPC config and exit.
     /// Does not start the app. Use before first run or to update L1 config from CLI.
     Init {
-        /// Enable Bitcoin Signet (predefined: localhost:38332)
-        #[arg(long)]
-        l1_signet: bool,
-        /// Enable Bitcoin Cash Testnet4 (predefined: 173.230.135.236:28332)
-        #[arg(long)]
-        l1_bch_testnet4: bool,
+        #[command(flatten)]
+        l1_chains: L1ChainArgs,
     },
+}
+
+/// Chains to enable in the L1 config
+#[derive(clap::Args, Clone, Copy, Debug)]
+pub(super) struct L1ChainArgs {
+    /// Enable Bitcoin in L1 config (predefined: localhost:8332)
+    #[arg(long)]
+    l1_btc: bool,
+    /// Enable Bitcoin Regtest in L1 config (predefined: localhost:18443)
+    #[arg(long)]
+    l1_regtest: bool,
+    /// Enable Bitcoin Signet in L1 config (predefined: localhost:38332)
+    #[arg(long)]
+    l1_signet: bool,
+}
+
+impl L1ChainArgs {
+    pub(super) fn parent_chains(self) -> Vec<ParentChainType> {
+        [
+            (self.l1_btc, ParentChainType::BTC),
+            (self.l1_regtest, ParentChainType::Regtest),
+            (self.l1_signet, ParentChainType::Signet),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, chain)| enabled.then_some(chain))
+        .collect()
+    }
 }
 
 #[inline(always)]
@@ -278,12 +301,8 @@ pub(super) struct RunArgs {
     /// Data directory for storing wallet data
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
-    /// Enable Bitcoin Signet in L1 config before start (predefined: localhost:38332)
-    #[arg(long)]
-    pub(super) l1_signet: bool,
-    /// Enable Bitcoin Cash Testnet4 in L1 config before start (predefined: 173.230.135.236:28332)
-    #[arg(long)]
-    pub(super) l1_bch_testnet4: bool,
+    #[command(flatten)]
+    pub(super) l1_chains: L1ChainArgs,
 }
 
 impl RunArgs {

@@ -1,5 +1,7 @@
 //! Test swap creation functionality
 
+use std::collections::HashMap;
+
 use bip300301_enforcer_integration_tests::{
     integration_test::{
         activate_sidechain, deposit, fund_enforcer, propose_sidechain,
@@ -10,14 +12,21 @@ use bip300301_enforcer_integration_tests::{
     },
     util::{AbortOnDrop, AsyncTrial, TestFailureCollector, TestFileRegistry},
 };
-use coinshift::types::transaction::outpoint::DEPOSIT_MATURITY;
-use coinshift::types::{Address, ParentChainType, SwapId, SwapState};
+use bitcoin::hex::{DisplayHex as _, FromHex as _};
+use coinshift::{
+    state::l1_proof::L1PaymentProof,
+    types::{
+        Address, ParentChainType, SwapId, SwapState,
+        transaction::outpoint::DEPOSIT_MATURITY,
+    },
+};
 use coinshift_app_rpc_api::{
     coinshift::RpcClient as _, node::RpcClient as _, wallet::RpcClient as _,
 };
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
+use jsonrpsee::{core::client::ClientT as _, rpc_params};
 use tokio::time::sleep;
 use tracing::Instrument as _;
 
@@ -53,6 +62,76 @@ const SWAP_FEE: u64 = 1_000;
 /// requires as proof they control the address they are reserving for.
 const ACCEPT_FUNDING: u64 = 100_000;
 const ACCEPT_FEE: u64 = 1_000; // 0.00001 BTC
+
+async fn mine_to_core(
+    enforcer_post_setup: &EnforcerPostSetup,
+    blocks: u32,
+) -> anyhow::Result<()> {
+    let bitcoind_client = &enforcer_post_setup.bitcoind_client;
+    let address: String = bitcoind_client
+        .request("getnewaddress", rpc_params![])
+        .await?;
+    let _block_hashes: Vec<bitcoin::BlockHash> = bitcoind_client
+        .request("generatetoaddress", rpc_params![blocks, address])
+        .await?;
+    Ok(())
+}
+
+/// Pay a swap on L1 with the commitment for `claimer`, mine the payment, and
+/// return its txid
+async fn pay_swap_on_l1(
+    enforcer_post_setup: &EnforcerPostSetup,
+    sidechain: &PostSetup,
+    swap_id: SwapId,
+    claimer: Address,
+    l1_recipient: &str,
+    l1_amount_sats: u64,
+) -> anyhow::Result<bitcoin::Txid> {
+    #[derive(serde::Deserialize)]
+    struct SendResponse {
+        txid: bitcoin::Txid,
+    }
+
+    let commitment = sidechain
+        .rpc_client
+        .l1_payment_commitment(swap_id, claimer)
+        .await?;
+    let l1_amount = bitcoin::Amount::from_sat(l1_amount_sats)
+        .to_string_in(bitcoin::Denomination::Bitcoin);
+    let outputs = [
+        HashMap::from([(l1_recipient, l1_amount)]),
+        HashMap::from([("data", commitment)]),
+    ];
+    // A new regtest chain has no fee history, so the fee rate is explicit
+    const FEE_RATE_SAT_VB: u32 = 1;
+    let SendResponse { txid } = enforcer_post_setup
+        .bitcoind_client
+        .request(
+            "send",
+            rpc_params![outputs, None::<u32>, "unset", FEE_RATE_SAT_VB],
+        )
+        .await?;
+    let () = mine_to_core(enforcer_post_setup, 1).await?;
+    Ok(txid)
+}
+
+async fn get_l1_payment_proof(
+    enforcer_post_setup: &EnforcerPostSetup,
+    txid: bitcoin::Txid,
+) -> anyhow::Result<String> {
+    let bitcoind_client = &enforcer_post_setup.bitcoind_client;
+    let merkle_block: String = bitcoind_client
+        .request("gettxoutproof", rpc_params![[txid]])
+        .await?;
+    let raw_tx: String = bitcoind_client
+        .request("getrawtransaction", rpc_params![txid])
+        .await?;
+    let proof = L1PaymentProof::new(
+        Vec::from_hex(&merkle_block)?,
+        Vec::from_hex(&raw_tx)?,
+    );
+    Ok(proof.to_bytes().to_lower_hex_string())
+}
 
 /// Verify that a swap was created successfully
 async fn verify_swap_created(
@@ -275,7 +354,7 @@ async fn swap_creation_fixed_task(
     let l2_recipient_address = sidechain.rpc_client.get_new_address().await?;
 
     // Generate a regtest address for L1 recipient
-    let l1_recipient_address = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     // Create a pre-specified swap (with l2_recipient)
     tracing::info!("Creating pre-specified swap");
@@ -366,7 +445,7 @@ async fn swap_creation_open_task(
         .await?;
     tracing::info!("Deposited to sidechain successfully");
 
-    let l1_recipient_address = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     // Create an open swap (without l2_recipient)
     tracing::info!("Creating open swap");
@@ -460,7 +539,7 @@ async fn swap_creation_open_fill_task(
         .await?;
     tracing::info!("Deposited to sidechain successfully");
 
-    let l1_recipient_address = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     // Create an open swap (without l2_recipient)
     tracing::info!("Creating open swap to later fill");
@@ -504,10 +583,8 @@ async fn swap_creation_open_fill_task(
     wait_for_locked_utxos(&sidechain.rpc_client, swap_id, SWAP_L2_AMOUNT)
         .await?;
 
-    // Bob reserves the swap on-chain BEFORE paying on L1. This is what entitles
-    // him to the escrow: the reservation is block data every node agrees on,
-    // unlike the L1 payment. Taking it after paying would let anyone watching
-    // front-run him.
+    // Bob reserves the swap before he pays on L1, so that no other claimer pays
+    // for the same swap.
     let claimer_address = sidechain.rpc_client.get_new_address().await?;
 
     // Fund that address first. `validate_swap_accept` requires the reservation
@@ -533,58 +610,40 @@ async fn swap_creation_open_fill_task(
     sidechain.bmm_single(&mut enforcer_post_setup).await?;
     sleep(std::time::Duration::from_millis(500)).await;
 
-    // Now Bob pays on L1 and reports it.
-    let fake_l1_txid_hex = "11".repeat(32);
-    sidechain
-        .rpc_client
-        .update_swap_l1_txid(
-            swap_id,
-            fake_l1_txid_hex.clone(),
-            1,
-            Some(claimer_address),
-        )
-        .await?;
-    // Allow wallet/state tasks to catch up
-    sleep(std::time::Duration::from_millis(500)).await;
-    wait_for_locked_utxos(&sidechain.rpc_client, swap_id, SWAP_L2_AMOUNT)
-        .await?;
-
-    tracing::info!(
-        "Open swap state updated to ReadyToClaim with L2 claimer address. swap_id={}, claimer={}",
+    // Now Bob pays on L1
+    let l1_txid = pay_swap_on_l1(
+        &enforcer_post_setup,
+        &sidechain,
         swap_id,
-        claimer_address
-    );
-    let status_ready = sidechain
-        .rpc_client
-        .get_swap_status(swap_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Swap not found after L1 update"))?;
-    anyhow::ensure!(
-        matches!(status_ready.state, SwapState::ReadyToClaim),
-        "Swap not ReadyToClaim after L1 update: {:?}",
-        status_ready.state
-    );
-    anyhow::ensure!(
-        status_ready.l2_claimer_address == Some(claimer_address),
-        "Stored l2_claimer_address should match: {:?}",
-        status_ready.l2_claimer_address
-    );
+        claimer_address,
+        l1_recipient_address,
+        SWAP_L1_AMOUNT,
+    )
+    .await?;
+    tracing::info!(%swap_id, %l1_txid, "Paid the swap on L1");
+    sleep(std::time::Duration::from_millis(500)).await;
+    // The confirmations count from the mainchain parent of the sidechain tip
+    sidechain.bmm_single(&mut enforcer_post_setup).await?;
+    sleep(std::time::Duration::from_millis(500)).await;
+    let l1_proof = get_l1_payment_proof(&enforcer_post_setup, l1_txid).await?;
 
-    // A claim naming anyone else must be refused, whatever this node's local
-    // view of the L1 fill says — the reservation decides.
-    let interloper = sidechain.rpc_client.get_new_address().await?;
-    let stolen = sidechain
+    let other_address = sidechain.rpc_client.get_new_address().await?;
+    let wrong_claimer = sidechain
         .rpc_client
-        .claim_swap(swap_id, Some(interloper))
+        .claim_swap(swap_id, Some(other_address), Some(l1_proof.clone()))
         .await;
     anyhow::ensure!(
-        stolen.is_err(),
-        "claiming an open swap reserved for someone else must fail"
+        wrong_claimer.is_err(),
+        "a claim to an address that the L1 payment does not commit to must fail"
     );
+    let no_proof = sidechain.rpc_client.claim_swap(swap_id, None, None).await;
+    anyhow::ensure!(no_proof.is_err(), "a claim without a proof must fail");
 
-    // Claim the swap: recipient is taken from stored l2_claimer_address (can pass None)
-    let claim_txid = sidechain.rpc_client.claim_swap(swap_id, None).await?;
-    tracing::info!(swap_id = %swap_id, claim_txid = %claim_txid, "Claimed swap");
+    let claim_txid = sidechain
+        .rpc_client
+        .claim_swap(swap_id, None, Some(l1_proof))
+        .await?;
+    tracing::info!(%swap_id, %claim_txid, "Claimed swap");
 
     // Mine the claim transaction into a block
     sidechain.bmm_single(&mut enforcer_post_setup).await?;
@@ -623,11 +682,21 @@ async fn swap_creation_open_fill_task(
         "Expected no locked outputs after swap completion"
     );
 
+    anyhow::ensure!(
+        completed_swap.l2_claimer_address == Some(claimer_address),
+        "the committed claimer must be recorded on the swap: {:?}",
+        completed_swap.l2_claimer_address
+    );
+    anyhow::ensure!(
+        completed_swap.l1_txid.to_hex() == l1_txid.to_string(),
+        "the proven L1 txid must be recorded on the swap"
+    );
+
     // Final report
     tracing::info!(
         swap_id = %swap_id,
         swap_create_txid = %swap_txid,
-        fake_l1_txid_hex = %fake_l1_txid_hex,
+        l1_txid = %l1_txid,
         claim_txid = %claim_txid,
         l1_recipient = l1_recipient_address,
         l1_amount_sats = SWAP_L1_AMOUNT,

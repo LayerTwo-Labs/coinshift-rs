@@ -16,13 +16,14 @@ use crate::{
         Accumulator, AccumulatorDiff, Address, AmountOverflowError,
         AmountUnderflowError, Authorized, AuthorizedTransaction, BlockHash,
         BlockIndexEvents, Body, Coinbase, CoinbaseTxid, FilledTransaction,
-        GetAddress, GetValue, Header, InPoint, M6id, MerkleRoot, OutPoint,
-        OutPointKey, Output, ParentChainType, PointedOutput, PointedOutputRef,
-        SpentOutput, Swap, SwapId, SwapReservation, SwapState, SwapTxId,
-        Transaction, TxData, UtreexoNodeHash, UtreexoProof, VERSION, Version,
-        WithdrawalBundle, WithdrawalBundleStatus,
+        GetAddress, GetValue, Header, InPoint, M6id, MerkleRoot, Network,
+        OutPoint, OutPointKey, Output, ParentChainType, PointedOutput,
+        PointedOutputRef, SpentOutput, Swap, SwapId, SwapReservation,
+        SwapState, SwapTxId, Transaction, TxData, UtreexoNodeHash,
+        UtreexoProof, VERSION, Version, WithdrawalBundle,
+        WithdrawalBundleStatus,
         authorization::{self, BatchVerificationContext},
-        proto::mainchain::TwoWayPegData,
+        proto::mainchain::{BlockHeaderInfo, TwoWayPegData},
         state::WithdrawalBundleInfo,
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
     },
@@ -31,6 +32,7 @@ use crate::{
 
 mod block;
 mod error;
+pub mod l1_proof;
 mod rollback;
 mod swap;
 mod two_way_peg_data;
@@ -146,17 +148,27 @@ pub struct State {
     /// On-chain reservations of open swaps, from `TxData::SwapAccept`.
     ///
     /// Consensus state: written only by block connect/disconnect and rebuilt by
-    /// `reconstruct_swaps`. Every node derives identical contents from the same
-    /// blocks, which is what lets claim validation enforce a payout target for
-    /// open swaps.
+    /// `reconstruct_swaps`. A reservation keeps a second claimer from an L1
+    /// payment for the same swap; it does not decide who gets the escrow.
     pub swap_reservations:
         DatabaseUnique<SerdeBincode<SwapId>, SerdeBincode<SwapReservation>>,
+    /// Mainchain headers. `Archive` writes this table.
+    main_header_infos: DatabaseUnique<
+        SerdeBincode<bitcoin::BlockHash>,
+        SerdeBincode<BlockHeaderInfo>,
+    >,
+    /// Sidechain headers. `Archive` writes this table.
+    headers: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Header>>,
+    network: Network,
 }
 
 impl State {
-    pub const NUM_DBS: u32 = 21;
+    pub const NUM_DBS: u32 = 23;
 
-    pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
+    pub fn new<Tls>(
+        env: &sneed::Env<Tls>,
+        network: Network,
+    ) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
         let block_index_events =
             DatabaseUnique::create(env, &mut rwtxn, "block_index_events")
@@ -244,6 +256,11 @@ impl State {
         let expired_swaps =
             DatabaseUnique::create(env, &mut rwtxn, "expired_swaps")
                 .map_err(EnvError::from)?;
+        let main_header_infos =
+            DatabaseUnique::create(env, &mut rwtxn, "main_header_infos")
+                .map_err(EnvError::from)?;
+        let headers = DatabaseUnique::create(env, &mut rwtxn, "headers")
+            .map_err(EnvError::from)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(Self {
             block_index_events,
@@ -267,6 +284,9 @@ impl State {
             locked_swap_outputs,
             expired_swaps,
             swap_reservations,
+            main_header_infos,
+            headers,
+            network,
         })
     }
 
@@ -308,6 +328,64 @@ impl State {
     ) -> Result<(), Error> {
         self.block_index_events.delete(rwtxn, &height)?;
         Ok(())
+    }
+
+    /// `prev_main_hash` of the tip's header, if there is a tip
+    pub(in crate::state) fn try_get_tip_prev_main_hash(
+        &self,
+        rotxn: &RoTxn,
+    ) -> Result<Option<bitcoin::BlockHash>, Error> {
+        let Some(tip) = self.try_get_tip(rotxn)? else {
+            return Ok(None);
+        };
+        let header = self.headers.try_get(rotxn, &tip)?;
+        Ok(header.map(|header| header.prev_main_hash))
+    }
+
+    /// The chain that swaps must target
+    pub fn swap_parent_chain(&self) -> ParentChainType {
+        ParentChainType::for_network(self.network)
+    }
+
+    /// Check an L1 payment proof for `swap` with the headers that this node
+    /// holds. The confirmations count from `anchor`.
+    pub(in crate::state) fn verify_l1_payment_proof(
+        &self,
+        rotxn: &RoTxn,
+        proof: &[u8],
+        swap: &Swap,
+        anchor: bitcoin::BlockHash,
+    ) -> Result<l1_proof::VerifiedL1Payment, Error> {
+        struct View<'a>(&'a State, &'a RoTxn<'a>);
+        impl l1_proof::MainchainView for View<'_> {
+            fn main_header_info(
+                &self,
+                block_hash: &bitcoin::BlockHash,
+            ) -> Result<Option<BlockHeaderInfo>, Error> {
+                Ok(self.0.main_header_infos.try_get(self.1, block_hash)?)
+            }
+        }
+        l1_proof::verify(
+            proof,
+            swap,
+            anchor,
+            self.swap_parent_chain(),
+            &View(self, rotxn),
+        )
+    }
+
+    /// Check an L1 payment proof for `swap`, with confirmations that count
+    /// from the `prev_main_hash` of the tip
+    pub fn verify_l1_payment_proof_at_tip(
+        &self,
+        rotxn: &RoTxn,
+        proof: &[u8],
+        swap: &Swap,
+    ) -> Result<l1_proof::VerifiedL1Payment, Error> {
+        let anchor = self
+            .try_get_tip_prev_main_hash(rotxn)?
+            .ok_or(Error::NoTip)?;
+        self.verify_l1_payment_proof(rotxn, proof, swap, anchor)
     }
 
     pub fn try_get_tip(
@@ -1002,8 +1080,8 @@ mod test {
     use crate::{
         state::State,
         types::{
-            Address, InPoint, OutPoint, OutPointKey, Output, OutputContent,
-            SpentOutput,
+            Address, Header, InPoint, MerkleRoot, Network, OutPoint,
+            OutPointKey, Output, OutputContent, SpentOutput,
         },
     };
 
@@ -1033,7 +1111,7 @@ mod test {
         test_name: &str,
     ) -> anyhow::Result<(temp_dir::TempDir, sneed::Env, State)> {
         let (temp_dir, env) = temp_env(test_name)?;
-        let state = State::new(&env)?;
+        let state = State::new(&env, Network::Regtest)?;
         Ok((temp_dir, env, state))
     }
 
@@ -1119,6 +1197,53 @@ mod test {
             "Expected sidechain wealth ({}), but computed ({})",
             expected_sidechain_wealth,
             sidechain_wealth,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn state_reads_headers_written_by_archive() -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash as _;
+
+        use crate::{
+            archive::Archive,
+            types::{
+                NonZeroBitcoinBlockHash, proto::mainchain::BlockHeaderInfo,
+            },
+        };
+
+        let temp_dir = temp_dir("headers-written-by-archive")?;
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(64 * 1024 * 1024)
+            .max_dbs(State::NUM_DBS + Archive::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
+        let state = State::new(&env, Network::Regtest)?;
+        let archive = Archive::new(&env)?;
+        let main_block_hash = bitcoin::BlockHash::from_byte_array([1; 32]);
+        let header_info = BlockHeaderInfo {
+            block_hash: NonZeroBitcoinBlockHash::new(main_block_hash)
+                .ok_or_else(|| anyhow::anyhow!("zero block hash"))?,
+            prev_block_hash: bitcoin::BlockHash::all_zeros(),
+            height: 0,
+            work: bitcoin::Work::from_be_bytes([0; 32]),
+        };
+        let header = Header {
+            merkle_root: MerkleRoot::from([0; 32]),
+            prev_side_hash: None,
+            prev_main_hash: main_block_hash,
+            roots: Vec::new(),
+        };
+        let mut rwtxn = env.write_txn()?;
+        archive.put_main_header_info(&mut rwtxn, &header_info)?;
+        archive.put_header(&mut rwtxn, &header)?;
+        state.tip.put(&mut rwtxn, &(), &header.hash())?;
+        assert_eq!(
+            state.main_header_infos.try_get(&rwtxn, &main_block_hash)?,
+            Some(header_info)
+        );
+        assert_eq!(
+            state.try_get_tip_prev_main_hash(&rwtxn)?,
+            Some(main_block_hash)
         );
         Ok(())
     }

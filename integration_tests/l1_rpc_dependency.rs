@@ -1,7 +1,5 @@
-//! Test that swap L1 presence and confirmation count depend on configured RPC.
-//!
-//! Documents COINSHIFT_HOW_IT_WORKS.md item 4: without RPC config for the swap's
-//! parent_chain, process_coinshift skips L1 lookup and the swap stays Pending.
+//! Test that a node without an L1 RPC config does not find an L1 payment, so the
+//! swap stays Pending.
 
 use bip300301_enforcer_integration_tests::{
     integration_test::deposit,
@@ -70,7 +68,7 @@ async fn l1_rpc_dependency_task(
         .bmm(&mut enforcer_post_setup, DEPOSIT_MATURITY)
         .await?;
 
-    let l1_recipient = "bcrt1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh";
+    let l1_recipient = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     let (swap_id, txid) = sidechain
         .rpc_client

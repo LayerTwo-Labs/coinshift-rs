@@ -120,6 +120,7 @@ pub fn prevalidate(
             rotxn,
             transaction,
             &filled_tx,
+            header.prev_main_hash,
         )?;
         total_fees = total_fees
             .checked_add(state.validate_filled_transaction(
@@ -457,6 +458,7 @@ pub fn validate(
             rotxn,
             &filled_transaction.transaction,
             filled_transaction,
+            header.prev_main_hash,
         )?;
         for (outpoint, utxo_hash) in &filled_transaction.transaction.inputs {
             all_input_keys.push(OutPointKey::from(outpoint));
