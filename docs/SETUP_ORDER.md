@@ -32,6 +32,8 @@ Make sure you have:
 
 ### Step 2: (Optional) Start Parentchain Regtest Node
 
+Swap payments go on the mainchain, so a swap does not use this node.
+
 **Script:** `scripts/regtest/2_start_parentchain.sh`
 
 ```bash

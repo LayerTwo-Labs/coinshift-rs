@@ -1,23 +1,21 @@
 # Coinshift
 
-Coinshift is a [BIP300](https://en.bitcoin.it/wiki/BIP_0300)-style sidechain node with a trustless **L2 <-> L1 swap** system. Exchange sidechain (L2) coins for parent-chain (L1) assets such as BTC, BCH, or LTC, and vice versa. The app includes a JSON-RPC server, CLI, and GUI.
+Coinshift is a [BIP300](https://en.bitcoin.it/wiki/BIP_0300)-style sidechain node with a trustless **L2 <-> L1 swap** system. Exchange sidechain (L2) coins for coins on the sidechain's own mainchain (L1). The app includes a JSON-RPC server, CLI, and GUI.
 
 - **Live node:** [coinshift.bip300.xyz](https://coinshift.bip300.xyz)
 - **Built by:** [Layer Two Labs](https://layertwolabs.com)
 
 ## Supported chains (swaps)
 
-Swaps support the following L1 parent chains (Bitcoin Core-compatible RPC):
+A swap payment goes on the sidechain's own mainchain. Each node checks the payment with the mainchain headers that it holds.
 
-| Chain            | Ticker | Default RPC port | Confirmations |
-|------------------|--------|------------------|---------------|
-| Bitcoin          | BTC    | 8332             | 6             |
-| Bitcoin Cash     | BCH    | 8332             | 3             |
-| Litecoin         | LTC    | 9332             | 3             |
-| Bitcoin Signet   | sBTC   | 38332            | 3             |
-| Bitcoin Regtest  | rBTC   | 18443            | 3             |
+| Network   | Parent chain    | Ticker | Default RPC port | Confirmations |
+|-----------|-----------------|--------|------------------|---------------|
+| `betanet` | Bitcoin         | BTC    | 8332             | 6             |
+| `signet`  | Bitcoin Signet  | sBTC   | 38332            | 3             |
+| `regtest` | Bitcoin Regtest | rBTC   | 18443            | 3             |
 
-Configure RPC per chain via the GUI (**L1 Config**) or CLI (`set-l1-config`). See [docs/ADDING_PARENT_CHAINS.md](docs/ADDING_PARENT_CHAINS.md) for adding new chains.
+Configure the L1 RPC via the GUI (**L1 Config**) or CLI (`set-l1-config`). See [docs/ADDING_PARENT_CHAINS.md](docs/ADDING_PARENT_CHAINS.md) for the requirements of a new chain.
 
 ## Building
 
@@ -102,7 +100,8 @@ The CLI talks to the Coinshift RPC server (default `http://localhost:6015`). Use
 | `create-swap` | Create L2->L1 swap (`--parent-chain`, `--l1-recipient-address`, amounts, etc.) |
 | `accept-swap` | Reserve an open swap for your L2 address, **before** paying on L1 (`--swap-id`) |
 | `update-swap-l1-txid` | Set L1 txid and confirmations for a swap |
-| `claim-swap` | Claim swap after L1 confirmations |
+| `l1-payment-commitment` | Show the `OP_RETURN` data that the L1 payment must have (`--swap-id`, `--l2-claimer-address`) |
+| `claim-swap` | Claim swap after L1 confirmations (`--l1-proof` if no L1 node is configured) |
 | `list-swaps` | List all swaps |
 | `list-swaps-by-recipient` | List swaps for one recipient |
 | `get-swap-status` | Status for one swap (`--swap-id`) |
@@ -150,12 +149,12 @@ The CLI talks to the Coinshift RPC server (default `http://localhost:6015`). Use
 | [docs/SETUP_ORDER.md](docs/SETUP_ORDER.md) | Step-by-step regtest setup (mainchain, enforcer, wallets, mining) |
 | [docs/ADDING_PARENT_CHAINS.md](docs/ADDING_PARENT_CHAINS.md) | Supported L1 chains and how to add new ones |
 | [docs/COINSHIFT_HOW_IT_WORKS.md](docs/COINSHIFT_HOW_IT_WORKS.md) | Architecture and swap flow |
-| [docs/SWAP_MECHANICS.html](docs/SWAP_MECHANICS.html) | Illustrated swap protocol: sequence diagrams, the consensus / node-local boundary, and what the L1 leg still trusts |
+| [docs/SWAP_MECHANICS.html](docs/SWAP_MECHANICS.html) | Illustrated swap protocol: sequence diagrams, and the consensus / node-local boundary |
 | [docs/MANUAL_SETUP_SWAP_REGTEST.md](docs/MANUAL_SETUP_SWAP_REGTEST.md) | Manual regtest + swap (Alice & Bob) |
 | [docs/ENFORCER_WALLET_GUIDE.md](docs/ENFORCER_WALLET_GUIDE.md) | Enforcer wallet creation and usage |
 | [docs/SETUP_COMMANDS.md](docs/SETUP_COMMANDS.md) | Copy-paste setup commands (signet/regtest) |
 | [docs/specs/swap-implementation-spec.md](docs/specs/swap-implementation-spec.md) | Swap implementation specification |
-| [docs/specs/L1_PAYMENT_PROOFS.html](docs/specs/L1_PAYMENT_PROOFS.html) | Proposal: verifying the parent-chain leg of a swap in consensus (awaiting a scope decision) |
+| [docs/specs/L1_PAYMENT_PROOFS.html](docs/specs/L1_PAYMENT_PROOFS.html) | Design of the L1 payment proof in a swap claim |
 
 ## Scripts
 

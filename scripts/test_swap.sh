@@ -4,7 +4,7 @@
 
 set -e
 
-RPC_URL="http://127.0.0.1:8332"
+RPC_URL="http://127.0.0.1:6015"
 BITCOIN_CLI="bitcoin-cli -regtest"
 
 # Colors for output
@@ -90,7 +90,7 @@ create_swap() {
     echo_info "Creating swap..."
     
     local result=$(rpc_call "create_swap" "{
-        \"parent_chain\": \"BTC\",
+        \"parent_chain\": \"Regtest\",
         \"l1_recipient_address\": \"$ALICE_L1_ADDR\",
         \"l1_amount_sats\": 100000,
         \"l2_recipient\": \"$BOB_L2_ADDR\",
@@ -127,7 +127,11 @@ check_swap_status() {
 send_l1_transaction() {
     echo_info "Bob sending L1 transaction to Alice..."
     
-    L1_TXID=$($BITCOIN_CLI sendtoaddress "$ALICE_L1_ADDR" 0.001)
+    local commitment=$(rpc_call "l1_payment_commitment" "{
+        \"swap_id\": \"$SWAP_ID\",
+        \"l2_claimer_address\": \"$BOB_L2_ADDR\"
+    }")
+    L1_TXID=$($BITCOIN_CLI send "[{\"$ALICE_L1_ADDR\": 0.001}, {\"data\": \"$commitment\"}]" | jq -r '.txid')
     $BITCOIN_CLI -generate 1 > /dev/null
     
     echo_info "L1 Transaction ID: $L1_TXID"

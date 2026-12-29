@@ -5,6 +5,8 @@
 
 Implement a trustless swap system for a BIP300-style sidechain that enables peer-to-peer exchanges between L2 (sidechain) coins and L1 (parent chain) assets. The system supports **L2 → L1 swaps** where Alice offers L2 coins in exchange for L1 assets (BTC, BCH, LTC, etc.) sent by Bob.
 
+**Status**: this is the initial specification. The L1 payment rules changed: see [L1_PAYMENT_PROOFS.html](L1_PAYMENT_PROOFS.html) and [COINSHIFT_HOW_IT_WORKS.md](../COINSHIFT_HOW_IT_WORKS.md).
+
 ## Important considerations
 
 * You don't need to accept non-mainchain assets for swaps (XMR, TRON, Eth, etc.)

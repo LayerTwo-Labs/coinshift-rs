@@ -4,13 +4,15 @@ This guide explains how to add support for new L1 blockchains (parent chains) to
 
 ## Currently Supported Parent Chains
 
-| Chain | Ticker | Default RPC Port | Confirmations |
-|-------|--------|------------------|---------------|
-| Bitcoin | BTC | 8332 | 6 |
-| Bitcoin Cash | BCH | 8332 | 3 |
-| Litecoin | LTC | 9332 | 3 |
-| Bitcoin Signet | sBTC | 38332 | 3 |
-| Bitcoin Regtest | rBTC | 18443 | 3 |
+| Network | Parent chain | Ticker | Default RPC Port | Confirmations |
+|---------|--------------|--------|------------------|---------------|
+| Betanet | Bitcoin | BTC | 8332 | 6 |
+| Signet | Bitcoin Signet | sBTC | 38332 | 3 |
+| Regtest | Bitcoin Regtest | rBTC | 18443 | 3 |
+
+A swap can target only the sidechain's own mainchain (`ParentChainType::for_network`). A claim carries a proof of its L1 payment, and nodes hold headers only for the mainchain. `BCH` and `LTC` exist in the enum, but consensus rejects a new swap for them.
+
+A chain that is not the mainchain needs a header chain that each node validates in consensus. The steps below add only the enum variant, the RPC settings and the UI.
 
 ## Architecture Overview
 
@@ -60,6 +62,7 @@ To be supported as a parent chain, a blockchain must implement these Bitcoin Cor
 |--------|---------|
 | `getblockchaininfo` | Get current block height and chain info |
 | `getrawtransaction` | Fetch transaction details by txid |
+| `getrawtransaction` (raw) and `gettxoutproof` | Build the proof of an L1 payment |
 | `listunspent` | List UTXOs for an address |
 
 ### Optional Methods
@@ -253,26 +256,6 @@ txindex=1
 rpcuser=myuser
 rpcpassword=mypassword
 rpcport=8332
-rpcallowip=127.0.0.1
-```
-
-#### Bitcoin Cash Node (`bitcoin.conf`)
-```ini
-server=1
-txindex=1
-rpcuser=myuser
-rpcpassword=mypassword
-rpcport=8332
-rpcallowip=127.0.0.1
-```
-
-#### Litecoin Core (`litecoin.conf`)
-```ini
-server=1
-txindex=1
-rpcuser=myuser
-rpcpassword=mypassword
-rpcport=9332
 rpcallowip=127.0.0.1
 ```
 
