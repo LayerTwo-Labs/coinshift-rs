@@ -6,7 +6,11 @@ use fallible_iterator::FallibleIterator as _;
 use sneed::{RoTxn, RwTxn, db::error::Error as DbError};
 
 use crate::{
-    state::{Error, State, SwapDiagnostic, error::InvalidSwapCancel, l1_proof},
+    state::{
+        Error, State, SwapDiagnostic,
+        error::{InvalidSwapAccept, InvalidSwapCancel},
+        l1_proof,
+    },
     types::{
         Address, BlockHash, FilledTransaction, GetValue, OutPoint, OutPointKey,
         Output, OutputContent, ParentChainType, Swap, SwapDirection, SwapId,
@@ -293,6 +297,31 @@ pub fn validate_swap_accept(
             "Swap {} expired at height {}, cannot be accepted at {}",
             swap_id, expires_at, height
         )));
+    }
+
+    let window = swap.parent_chain.accept_expiration_blocks();
+    let reservation_expires_at = height.saturating_add(window);
+    if let Some(swap_expires_at) = swap.expires_at_height
+        && reservation_expires_at > swap_expires_at
+    {
+        return Err(InvalidSwapAccept::ExpiresBeforeReservation {
+            reservation_expires_at,
+            swap_expires_at,
+            swap_id,
+        }
+        .into());
+    }
+
+    // The creator sets the confirmations. The other half of the window is for
+    // the L1 payment to get into a block, and for the claim.
+    let max_confirmations = window / 2;
+    if swap.required_confirmations > max_confirmations {
+        return Err(InvalidSwapAccept::TooManyConfirmations {
+            max: max_confirmations,
+            required: swap.required_confirmations,
+            swap_id,
+        }
+        .into());
     }
 
     // First reservation wins while it is live; a lapsed one releases the swap.
@@ -3138,6 +3167,57 @@ mod tests {
                 Err(err) => panic!("{payer} at height {height}: {err:#}"),
             }
         }
+    }
+
+    /// Validate a `SwapAccept` at height 10 for a swap with these terms
+    fn validate_accept_of_swap(
+        expires_at_height: u32,
+        required_confirmations: u32,
+    ) -> Result<(), Error> {
+        let mut fx = swap_fixture(None);
+        fx.swap.expires_at_height = Some(expires_at_height);
+        fx.swap.required_confirmations = required_confirmations;
+        let mut rwtxn = fx.env.write_txn().unwrap();
+        fx.state.save_swap(&mut rwtxn, &fx.swap).unwrap();
+        rwtxn.commit().unwrap();
+        set_height(&fx.env, &fx.state, 10);
+        let claimer = Address([7u8; 20]);
+        let (tx, filled) = accept_tx(fx.swap.id, claimer, claimer);
+        let rotxn = fx.env.read_txn().unwrap();
+        validate_block_transaction(&fx.state, &rotxn, &tx, &filled, no_anchor())
+    }
+
+    #[test]
+    fn swap_accept_needs_time_for_a_full_reservation() {
+        let lapses_at =
+            10 + ParentChainType::Regtest.accept_expiration_blocks();
+        assert!(validate_accept_of_swap(lapses_at, 1).is_ok());
+        let result = validate_accept_of_swap(lapses_at - 1, 1);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapAccept(
+                    InvalidSwapAccept::ExpiresBeforeReservation { .. }
+                ))
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn swap_accept_needs_time_for_the_confirmations() {
+        let max = ParentChainType::Regtest.accept_expiration_blocks() / 2;
+        assert!(validate_accept_of_swap(1_000, max).is_ok());
+        let result = validate_accept_of_swap(1_000, max + 1);
+        assert!(
+            matches!(
+                result,
+                Err(Error::InvalidSwapAccept(
+                    InvalidSwapAccept::TooManyConfirmations { .. }
+                ))
+            ),
+            "got {result:?}"
+        );
     }
 
     #[test]
