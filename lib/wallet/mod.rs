@@ -648,7 +648,6 @@ impl Wallet {
     /// For pre-specified swaps: recipient should be swap.l2_recipient
     /// For open swaps: recipient should be the claimer's L2 address (l2_claimer_address)
     pub fn create_swap_claim_tx(
-        &self,
         accumulator: &Accumulator,
         swap_id: SwapId,
         recipient: Address,

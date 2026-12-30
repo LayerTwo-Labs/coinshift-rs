@@ -12,9 +12,11 @@ use coinshift::{
     parent_chain_rpc::{self, ParentChainRpcClient},
     state,
     types::{
-        self, Address, AuthorizedTransaction, Coinbase, FilledTransaction,
-        NonZeroBitcoinBlockHash, OutPoint, Output, ParentChainType, SwapId,
-        SwapState, SwapTxId, Transaction,
+        self, Address, Authorization, AuthorizedTransaction, Coinbase,
+        FilledTransaction, NonZeroBitcoinBlockHash, OutPoint, Output,
+        ParentChainType, SwapId, SwapState, SwapTxId, Transaction, TxData,
+        Txid,
+        authorization::{self, SigningKey},
         proto::mainchain::{
             self,
             generated::{
@@ -40,6 +42,8 @@ use tonic_health::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Authorization(#[from] authorization::Error),
     #[error(transparent)]
     ComputeMerkleRoot(#[from] coinshift::types::ComputeMerkleRootError),
     #[error("CUSF mainchain proto error")]
@@ -406,6 +410,90 @@ impl App {
         Ok(more_blocks)
     }
 
+    /// Send a `SwapClaim` for each swap that has a payment with sufficient
+    /// confirmations. The payment names the address that gets the escrow, so
+    /// any node can send the claim.
+    fn claim_paid_swaps(
+        node: &Node<MainchainTransport>,
+        l1_rpc_config_path: &Path,
+    ) -> Result<(), Error> {
+        let mut swap_ids = Vec::new();
+        {
+            let state = node.state();
+            let rotxn = node.env().read_txn().map_err(node::Error::from)?;
+            for swap in state.load_all_swaps(&rotxn)? {
+                match swap.state {
+                    SwapState::ReadyToClaim => (),
+                    SwapState::Pending
+                    | SwapState::WaitingConfirmations(..)
+                    | SwapState::Completed
+                    | SwapState::Cancelled => continue,
+                }
+                let is_reserved_for_other = state
+                    .live_swap_reservation(&rotxn, &swap)?
+                    .is_some_and(|reservation| {
+                        swap.l2_claimer_address != Some(reservation.claimer)
+                    });
+                if !is_reserved_for_other {
+                    swap_ids.push(swap.id);
+                }
+            }
+        }
+        if swap_ids.is_empty() {
+            return Ok(());
+        }
+        let claimed: HashSet<SwapId> = node
+            .get_all_transactions()?
+            .into_iter()
+            .filter_map(|tx| match tx.transaction.data {
+                TxData::SwapClaim { swap_id, .. } => Some(SwapId(swap_id)),
+                TxData::Regular
+                | TxData::SwapAccept { .. }
+                | TxData::SwapCancel { .. }
+                | TxData::SwapCreate { .. } => None,
+            })
+            .collect();
+        for swap_id in swap_ids {
+            if claimed.contains(&swap_id) {
+                continue;
+            }
+            // One swap must not stop the claims of the others. The next check
+            // tries again.
+            match Self::claim_paid_swap(node, l1_rpc_config_path, swap_id) {
+                Ok(txid) => tracing::info!(%swap_id, %txid, "Claimed a swap"),
+                Err(err) => {
+                    let err = anyhow::Error::from(err);
+                    tracing::debug!(%swap_id, "Unable to claim swap: {err:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn claim_paid_swap(
+        node: &Node<MainchainTransport>,
+        l1_rpc_config_path: &Path,
+        swap_id: SwapId,
+    ) -> Result<Txid, Error> {
+        let (transaction, _) =
+            Self::swap_claim_tx(node, l1_rpc_config_path, swap_id, None, None)?;
+        let txid = transaction.txid();
+        // Any key can sign for the escrow in a claim
+        let signing_key = SigningKey::new(&mut rand::rng());
+        let signature =
+            authorization::sign(rand::rng(), &signing_key, &transaction)?;
+        let authorization = Authorization {
+            verifying_key: signing_key.into(),
+            signature,
+        };
+        let authorizations = vec![authorization; transaction.inputs.len()];
+        let () = node.submit_transaction(AuthorizedTransaction {
+            transaction,
+            authorizations,
+        })?;
+        Ok(txid)
+    }
+
     async fn swap_l1_task(
         node: Arc<Node<MainchainTransport>>,
         l1_rpc_config_path: PathBuf,
@@ -432,6 +520,7 @@ impl App {
                     &l1_rpc_config_path,
                     &mut search,
                 )?;
+                let () = Self::claim_paid_swaps(&node, &l1_rpc_config_path)?;
                 Ok::<_, Error>((search, more_blocks))
             })
             .await
@@ -763,10 +852,33 @@ impl App {
         l2_claimer_address: Option<Address>,
         l1_proof: Option<Vec<u8>>,
     ) -> Result<Transaction, Error> {
-        let state = self.node.state();
+        let (tx, locked_utxos) = Self::swap_claim_tx(
+            &self.node,
+            &l1_rpc_config_path(),
+            swap_id,
+            l2_claimer_address,
+            l1_proof,
+        )?;
+        // `Wallet::authorize` finds the address of each input in the wallet
+        let _derived_new: bool = self.wallet.put_utxos(
+            &HashMap::new(),
+            &HashMap::new(),
+            &locked_utxos,
+        )?;
+        Ok(tx)
+    }
+
+    /// A `SwapClaim` for `swap_id`, and the outputs that it spends
+    fn swap_claim_tx(
+        node: &Node<MainchainTransport>,
+        l1_rpc_config_path: &Path,
+        swap_id: SwapId,
+        l2_claimer_address: Option<Address>,
+        l1_proof: Option<Vec<u8>>,
+    ) -> Result<(Transaction, HashMap<OutPoint, Output>), Error> {
+        let state = node.state();
         let swap = {
-            let rotxn =
-                self.node.env().read_txn().map_err(node::Error::from)?;
+            let rotxn = node.env().read_txn().map_err(node::Error::from)?;
             state
                 .get_swap(&rotxn, &swap_id)?
                 .ok_or(state::Error::SwapNotFound { swap_id })?
@@ -778,7 +890,7 @@ impl App {
                     return Err(Error::NoL1Payment { swap_id });
                 }
                 let rpc_config = parent_chain_rpc::load_rpc_config_from_path(
-                    &l1_rpc_config_path(),
+                    l1_rpc_config_path,
                     swap.parent_chain,
                 )
                 .ok_or(Error::NoL1RpcConfig {
@@ -791,8 +903,7 @@ impl App {
             }
         };
         let recipient = {
-            let rotxn =
-                self.node.env().read_txn().map_err(node::Error::from)?;
+            let rotxn = node.env().read_txn().map_err(node::Error::from)?;
             state
                 .verify_l1_payment_proof_at_tip(&rotxn, &proof, &swap)?
                 .claimer
@@ -805,23 +916,20 @@ impl App {
                 requested,
             });
         }
-        let locked_utxos = self.swap_escrow_utxos(swap_id)?;
-        // `Wallet::authorize` finds the address of each input in the wallet
-        let _derived_new: bool = self.wallet.put_utxos(
-            &HashMap::new(),
-            &HashMap::new(),
-            &locked_utxos,
-        )?;
-        let accumulator = self.node.get_tip_accumulator()?;
-        let tx = self.wallet.create_swap_claim_tx(
+        let locked_utxos = Self::swap_escrow_utxos(node, swap_id)?;
+        let accumulator = node.get_tip_accumulator()?;
+        let tx = Wallet::create_swap_claim_tx(
             &accumulator,
             swap_id,
             recipient,
-            locked_utxos.into_iter().collect(),
+            locked_utxos
+                .iter()
+                .map(|(outpoint, output)| (*outpoint, output.clone()))
+                .collect(),
             swap.l2_recipient.is_none().then_some(recipient),
             proof,
         )?;
-        Ok(tx)
+        Ok((tx, locked_utxos))
     }
 
     /// Build a `SwapCancel` for `swap_id`, ready to sign. The escrow, less
@@ -831,7 +939,7 @@ impl App {
         swap_id: SwapId,
         fee: bitcoin::Amount,
     ) -> Result<Transaction, Error> {
-        let locked_utxos = self.swap_escrow_utxos(swap_id)?;
+        let locked_utxos = Self::swap_escrow_utxos(&self.node, swap_id)?;
         // `Wallet::authorize` finds the address of each input in the wallet
         let _derived_new: bool = self.wallet.put_utxos(
             &HashMap::new(),
@@ -850,11 +958,10 @@ impl App {
 
     /// The unspent `SwapPending` outputs of `swap_id`
     fn swap_escrow_utxos(
-        &self,
+        node: &Node<MainchainTransport>,
         swap_id: SwapId,
     ) -> Result<HashMap<OutPoint, Output>, Error> {
-        let locked_utxos: HashMap<OutPoint, Output> = self
-            .node
+        let locked_utxos: HashMap<OutPoint, Output> = node
             .get_all_utxos()?
             .into_iter()
             .filter(|(_, output)| match &output.content {
