@@ -251,9 +251,8 @@ fn validating_height(state: &State, rotxn: &RoTxn) -> Result<u32, Error> {
 /// Validate a `SwapAccept`: a reservation of an open swap for a claimer.
 ///
 /// Every rule here is decided from block data alone, so the reservation is
-/// identical on every node. It keeps a second claimer from an L1 payment for
-/// the same swap. The proven L1 payment, not the reservation, decides who gets
-/// the escrow (see [`validate_swap_claim_consensus`]).
+/// identical on every node. While it is live, only its claimer can get the
+/// escrow (see [`validate_swap_claim_consensus`]).
 pub fn validate_swap_accept(
     state: &State,
     rotxn: &RoTxn,
@@ -297,9 +296,7 @@ pub fn validate_swap_accept(
     }
 
     // First reservation wins while it is live; a lapsed one releases the swap.
-    if let Some(reservation) = state.get_swap_reservation(rotxn, &swap_id)?
-        && reservation.is_live_at(swap.parent_chain, height)
-    {
+    if let Some(reservation) = state.live_swap_reservation(rotxn, &swap)? {
         return Err(Error::InvalidTransaction(format!(
             "Swap {} is already reserved by {} until height {}",
             swap_id,
@@ -379,9 +376,7 @@ pub fn validate_swap_cancel(
         }
         .into());
     }
-    if let Some(reservation) = state.get_swap_reservation(rotxn, &swap_id)?
-        && reservation.is_live_at(swap.parent_chain, height)
-    {
+    if let Some(reservation) = state.live_swap_reservation(rotxn, &swap)? {
         return Err(InvalidSwapCancel::Reserved {
             claimer: reservation.claimer,
             swap_id,
@@ -554,6 +549,16 @@ fn validate_swap_claim_consensus(
     let proof = proof_data.as_deref().ok_or(Error::MissingL1Proof)?;
     let payment = state.verify_l1_payment_proof(rotxn, proof, &swap, anchor)?;
     let expected_recipient = payment.claimer;
+
+    if let Some(reservation) = state.live_swap_reservation(rotxn, &swap)?
+        && reservation.claimer != expected_recipient
+    {
+        return Err(Error::SwapClaimNotReserver {
+            claimer: expected_recipient,
+            reserved_for: reservation.claimer,
+            swap_id,
+        });
+    }
 
     if let Some(declared) = l2_claimer_address
         && *declared != expected_recipient
@@ -1909,6 +1914,24 @@ impl State {
         Ok(swap_id)
     }
 
+    /// The outputs that are locked to a swap
+    pub fn swap_locked_outputs(
+        &self,
+        rotxn: &RoTxn,
+        swap_id: SwapId,
+    ) -> Result<Vec<OutPoint>, Error> {
+        let outpoints = self
+            .locked_swap_outputs
+            .iter(rotxn)
+            .map_err(DbError::from)?
+            .filter_map(|(outpoint_key, locked_swap_id)| {
+                Ok((locked_swap_id == swap_id).then(|| outpoint_key.into()))
+            })
+            .collect()
+            .map_err(DbError::from)?;
+        Ok(outpoints)
+    }
+
     /// Read the on-chain reservation for a swap, if any.
     pub fn get_swap_reservation(
         &self,
@@ -1916,6 +1939,21 @@ impl State {
         swap_id: &SwapId,
     ) -> Result<Option<SwapReservation>, Error> {
         Ok(self.swap_reservations.try_get(rotxn, swap_id)?)
+    }
+
+    /// The reservation of `swap` that is live in the next block, if any
+    pub fn live_swap_reservation(
+        &self,
+        rotxn: &RoTxn,
+        swap: &Swap,
+    ) -> Result<Option<SwapReservation>, Error> {
+        let height = validating_height(self, rotxn)?;
+        let reservation =
+            self.get_swap_reservation(rotxn, &swap.id)?
+                .filter(|reservation| {
+                    reservation.is_live_at(swap.parent_chain, height)
+                });
+        Ok(reservation)
     }
 
     /// Record a reservation. Called only from block connect / reconstruction.
@@ -2055,6 +2093,18 @@ impl State {
         self.save_swap(rwtxn, &swap)?;
 
         Ok(())
+    }
+
+    /// Forget the L1 payment that this node recorded for a swap, so that
+    /// [`State::update_swap_l1_txid`] can record another one
+    pub(crate) fn reset_swap_l1_payment(
+        &self,
+        rwtxn: &mut RwTxn,
+        swap: &Swap,
+    ) -> Result<(), Error> {
+        let mut swap = swap.clone();
+        swap.state = SwapState::Pending;
+        self.save_swap(rwtxn, &swap)
     }
 
     /// Update confirmation count for a swap already in WaitingConfirmations.
@@ -3034,45 +3084,60 @@ mod tests {
         (tx, filled)
     }
 
-    #[test]
-    fn block_validation_pays_the_prover_even_when_another_reserved() {
-        let reserver = Address([7u8; 20]);
-        let payer = Address([9u8; 20]);
-        let fx = {
-            let (dir, env, state, _swap_id, outpoint, locked_output) =
-                open_swap_state(Some((reserver, 10)));
-            let rotxn = env.read_txn().unwrap();
-            let swap =
-                state.get_swap(&rotxn, &SwapId([8u8; 32])).unwrap().unwrap();
-            drop(rotxn);
-            SwapFixture {
-                _dir: dir,
-                env,
-                state,
-                swap,
-                outpoint,
-                locked_output,
-            }
-        };
-        set_height(&fx.env, &fx.state, 12);
+    /// Validate a claim by `payer` at `height`, for a swap that `reserver`
+    /// reserved at height 10
+    fn validate_claim_of_reserved_swap(
+        reserver: Address,
+        payer: Address,
+        height: u32,
+    ) -> Result<(), Error> {
+        let fx = swap_fixture(None);
+        let mut rwtxn = fx.env.write_txn().unwrap();
+        fx.state
+            .reserve_swap(&mut rwtxn, &fx.swap.id, reserver, 10)
+            .unwrap();
+        rwtxn.commit().unwrap();
+        set_height(&fx.env, &fx.state, height);
         let (proof, hashes) =
             install_payment(&fx.state, &fx.env, &l1_payment(&fx.swap, &payer));
-        let to_payer = claim_tx(
+        let tx = claim_tx(
             fx.swap.id,
             fx.outpoint,
             None,
             vec![(payer, 50_000)],
-            Some(proof.clone()),
-        );
-        assert!(validate_claim(&fx, &to_payer, hashes[2]).is_ok());
-        let to_reserver = claim_tx(
-            fx.swap.id,
-            fx.outpoint,
-            None,
-            vec![(reserver, 50_000)],
             Some(proof),
         );
-        assert!(validate_claim(&fx, &to_reserver, hashes[2]).is_err());
+        validate_claim(&fx, &tx, hashes[2])
+    }
+
+    #[test]
+    fn live_reservation_decides_who_can_claim() {
+        let reserver = Address([7u8; 20]);
+        let other = Address([9u8; 20]);
+        let lapses_at =
+            10 + ParentChainType::Regtest.accept_expiration_blocks();
+        for (payer, height, is_valid) in [
+            (reserver, 12, true),
+            (other, 12, false),
+            (other, lapses_at - 1, false),
+            (other, lapses_at, true),
+            (reserver, lapses_at, true),
+        ] {
+            let result =
+                validate_claim_of_reserved_swap(reserver, payer, height);
+            match result {
+                Ok(()) => assert!(is_valid, "{payer} at height {height}"),
+                Err(Error::SwapClaimNotReserver {
+                    claimer,
+                    reserved_for,
+                    ..
+                }) => {
+                    assert!(!is_valid, "{payer} at height {height}");
+                    assert_eq!((claimer, reserved_for), (other, reserver));
+                }
+                Err(err) => panic!("{payer} at height {height}: {err:#}"),
+            }
+        }
     }
 
     #[test]

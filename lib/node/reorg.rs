@@ -11,7 +11,7 @@ use crate::{
     node::error::net_task::Error,
     state::{self, State},
     types::{
-        BlockHash, Body, Header, MerkleRoot, Tip,
+        BlockHash, Body, Header, MerkleRoot, SwapId, Tip, TxData,
         authorization::BatchVerificationContext, proto::mainchain,
     },
 };
@@ -88,7 +88,33 @@ fn connect_tip(
     for transaction in &body.transactions {
         let () = mempool.delete_confirmed(rwtxn, transaction.txid())?;
     }
+    let () = evict_spenders_of_reserved_escrow(rwtxn, mempool, state, body)?;
     let () = mempool.regenerate_proofs(rwtxn, &accumulator)?;
+    Ok(())
+}
+
+/// A reservation in `body` makes a cancel, or a claim by another address,
+/// invalid. In the mempool it would block the claim of the reserver.
+fn evict_spenders_of_reserved_escrow(
+    rwtxn: &mut RwTxn<'_>,
+    mempool: &MemPool,
+    state: &State,
+    body: &Body,
+) -> Result<(), Error> {
+    for transaction in &body.transactions {
+        let swap_id = match &transaction.data {
+            TxData::SwapAccept { swap_id, .. } => SwapId(*swap_id),
+            TxData::Regular
+            | TxData::SwapCancel { .. }
+            | TxData::SwapClaim { .. }
+            | TxData::SwapCreate { .. } => continue,
+        };
+        for outpoint in state.swap_locked_outputs(rwtxn, swap_id)? {
+            if let Some(spender) = mempool.spender(rwtxn, &outpoint)? {
+                let () = mempool.delete(rwtxn, spender)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -415,4 +441,75 @@ pub(in crate::node) fn reorg_to_tip<ThreadLocalStorage>(
     rwtxn.commit().map_err(RwTxnError::from)?;
     tracing::info!("synced to tip: {}", new_tip.block_hash);
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        Address, AuthorizedTransaction, Coinbase, Network, OutPoint,
+        Transaction, Txid,
+    };
+
+    fn spend(outpoint: OutPoint, data: TxData) -> AuthorizedTransaction {
+        AuthorizedTransaction {
+            transaction: Transaction {
+                inputs: vec![(outpoint, [0; 32])].into(),
+                data,
+                ..Default::default()
+            },
+            authorizations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reservation_evicts_the_spenders_of_its_escrow() -> anyhow::Result<()> {
+        let temp_dir = temp_dir::TempDir::new()?;
+        let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
+        opts.map_size(64 * 1024 * 1024)
+            .max_dbs(MemPool::NUM_DBS + State::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
+        let state = State::new(&env, Network::Regtest)?;
+        let mempool = MemPool::new(&env)?;
+
+        let mut rwtxn = env.write_txn()?;
+        let mut cancels = Vec::new();
+        for id in [1, 2] {
+            let escrow = OutPoint::Regular {
+                txid: Txid([id; 32]),
+                vout: 0,
+            };
+            let () = state.lock_output_to_swap(
+                &mut rwtxn,
+                &escrow,
+                &SwapId([id; 32]),
+            )?;
+            let cancel =
+                spend(escrow, TxData::SwapCancel { swap_id: [id; 32] });
+            let () = mempool.put(&mut rwtxn, &cancel)?;
+            cancels.push(cancel.transaction.txid());
+        }
+        let accept = Transaction {
+            data: TxData::SwapAccept {
+                swap_id: [1; 32],
+                l2_claimer_address: Address([7; 20]),
+            },
+            ..Default::default()
+        };
+        let body = Body {
+            coinbase: Coinbase::default(),
+            transactions: vec![accept],
+            authorizations: Vec::new(),
+        };
+        let () = evict_spenders_of_reserved_escrow(
+            &mut rwtxn, &mempool, &state, &body,
+        )?;
+        let remaining: Vec<Txid> = mempool
+            .take_all(&rwtxn)?
+            .iter()
+            .map(|tx| tx.transaction.txid())
+            .collect();
+        assert_eq!(remaining, vec![cancels[1]]);
+        Ok(())
+    }
 }

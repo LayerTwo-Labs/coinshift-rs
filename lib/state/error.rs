@@ -268,6 +268,15 @@ pub enum Error {
     SwapNotFound { swap_id: SwapId },
     #[error("SwapClaim carries no L1 payment proof")]
     MissingL1Proof,
+    #[error(
+        "swap {swap_id} is reserved for {reserved_for}, but the L1 payment \
+         commits to {claimer}"
+    )]
+    SwapClaimNotReserver {
+        claimer: Address,
+        reserved_for: Address,
+        swap_id: SwapId,
+    },
     #[error(transparent)]
     L1Proof(#[from] super::l1_proof::Error),
     #[error("Only the swap creator can cancel or delete this swap")]
