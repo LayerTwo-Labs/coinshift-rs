@@ -89,11 +89,10 @@ async fn run(
     env: sneed::Env<heed::WithoutTls>,
     state: State,
     mempool: MemPool,
+    mut snapshot: Snapshot,
     events_tx: broadcast::Sender<NodeEvent>,
 ) -> Result<(), Error> {
     let mut changes = futures::stream::select(state.watch(), mempool.watch());
-    let mut snapshot = Snapshot::default();
-    let _initial: Vec<NodeEvent> = snapshot.update(&env, &state, &mempool)?;
     while let Some(()) = changes.next().await {
         for event in snapshot.update(&env, &state, &mempool)? {
             let _no_subscribers: Result<usize, _> = events_tx.send(event);
@@ -115,17 +114,20 @@ impl EventsTaskHandle {
         state: State,
         mempool: MemPool,
         fatal_error_tx: FatalErrorTx,
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        let mut snapshot = Snapshot::default();
+        let _initial: Vec<NodeEvent> =
+            snapshot.update(&env, &state, &mempool)?;
         let (events_tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let task = spawn(supervise(
             "Events",
-            run(env, state, mempool, events_tx.clone()),
+            run(env, state, mempool, snapshot, events_tx.clone()),
             fatal_error_tx,
         ));
-        Self {
+        Ok(Self {
             task: Arc::new(task),
             events_tx,
-        }
+        })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
@@ -183,7 +185,9 @@ mod test {
 
     #[test]
     fn mempool_changes_are_listed_and_sent_in_order() -> anyhow::Result<()> {
-        let runtime = tokio::runtime::Runtime::new()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
         runtime.block_on(async {
             let temp_dir = temp_dir::TempDir::new()?;
             let channel =
