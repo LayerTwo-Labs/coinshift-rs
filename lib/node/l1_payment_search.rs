@@ -1,6 +1,6 @@
 //! Search of L1 blocks for the payments of pending swaps
 //!
-//! The result is local to this node: it tells the user when to claim. A
+//! The result is local to this node: it tells the node when to claim. A
 //! `SwapClaim` carries its own proof of the L1 payment.
 
 use std::collections::HashMap;
@@ -27,8 +27,42 @@ pub struct L1PaymentSearch {
     last_searched: HashMap<SwapId, bitcoin::BlockHash>,
 }
 
+struct SearchedSwap {
+    swap: Swap,
+    /// While a reservation is live, only this address can claim
+    reserved_for: Option<Address>,
+}
+
+impl SearchedSwap {
+    fn new(
+        rotxn: &RoTxn,
+        state: &State,
+        swap: Swap,
+    ) -> Result<Option<Self>, Error> {
+        let reserved_for = state
+            .live_swap_reservation(rotxn, &swap)?
+            .map(|reservation| reservation.claimer);
+        let is_searched = match swap.state {
+            SwapState::Pending => true,
+            // Another address can pay before the reservation
+            SwapState::WaitingConfirmations(..) | SwapState::ReadyToClaim => {
+                reserved_for.is_some_and(|reserved_for| {
+                    swap.l2_claimer_address != Some(reserved_for)
+                })
+            }
+            SwapState::Completed | SwapState::Cancelled => false,
+        };
+        Ok(is_searched.then_some(Self { swap, reserved_for }))
+    }
+
+    fn can_claim(&self, claimer: Address) -> bool {
+        self.reserved_for
+            .is_none_or(|reserved_for| reserved_for == claimer)
+    }
+}
+
 struct Batch {
-    swaps: HashMap<SwapId, Swap>,
+    swaps: HashMap<SwapId, SearchedSwap>,
     /// In ascending order
     blocks: Vec<BlockHeaderInfo>,
     /// Height of the L1 block that the confirmations count from
@@ -43,7 +77,7 @@ struct Payment {
 
 fn find_payments(
     block: &bitcoin::Block,
-    swaps: &HashMap<SwapId, Swap>,
+    swaps: &HashMap<SwapId, SearchedSwap>,
 ) -> Vec<Payment> {
     block
         .txdata
@@ -52,12 +86,22 @@ fn find_payments(
             let (swap_id, _) = l1_proof::find_commitment(tx)?;
             let swap = swaps.get(&swap_id)?;
             let txid = tx.compute_txid();
-            match l1_proof::check_payment(tx, swap) {
-                Ok(claimer) => Some(Payment {
+            match l1_proof::check_payment(tx, &swap.swap) {
+                Ok(claimer) if swap.can_claim(claimer) => Some(Payment {
                     swap_id,
                     txid,
                     claimer,
                 }),
+                Ok(claimer) => {
+                    tracing::info!(
+                        %swap_id,
+                        l1_txid = %txid,
+                        %claimer,
+                        "L1 payment is not from the address that reserved the \
+                         swap"
+                    );
+                    None
+                }
                 Err(err) => {
                     let err = ErrorChain::new(&err);
                     tracing::info!(
@@ -91,16 +135,16 @@ fn record_payments(
     } in payments
     {
         // A sidechain block can change the swap during the L1 query
-        match state.get_swap(&rwtxn, &swap_id)?.map(|swap| swap.state) {
-            Some(SwapState::Pending) => (),
-            Some(
-                SwapState::WaitingConfirmations(..)
-                | SwapState::ReadyToClaim
-                | SwapState::Completed
-                | SwapState::Cancelled,
-            )
-            | None => continue,
+        let Some(swap) = state.get_swap(&rwtxn, &swap_id)? else {
+            continue;
+        };
+        let Some(swap) = SearchedSwap::new(&rwtxn, state, swap)? else {
+            continue;
+        };
+        if !swap.can_claim(claimer) {
+            continue;
         }
+        let () = state.reset_swap_l1_payment(&mut rwtxn, &swap.swap)?;
         match state.update_swap_l1_txid(
             &mut rwtxn,
             &swap_id,
@@ -147,18 +191,15 @@ impl L1PaymentSearch {
         const MAX_BLOCKS: usize = 10;
 
         let parent_chain = state.swap_parent_chain();
-        let swaps: HashMap<SwapId, Swap> = state
-            .load_all_swaps(rotxn)?
-            .into_iter()
-            .filter(|swap| match swap.state {
-                SwapState::Pending => swap.parent_chain == parent_chain,
-                SwapState::WaitingConfirmations(..)
-                | SwapState::ReadyToClaim
-                | SwapState::Completed
-                | SwapState::Cancelled => false,
-            })
-            .map(|swap| (swap.id, swap))
-            .collect();
+        let mut swaps = HashMap::<SwapId, SearchedSwap>::new();
+        for swap in state.load_all_swaps(rotxn)? {
+            if swap.parent_chain != parent_chain {
+                continue;
+            }
+            if let Some(swap) = SearchedSwap::new(rotxn, state, swap)? {
+                swaps.insert(swap.swap.id, swap);
+            }
+        }
         // A swap that a reorg makes pending again starts from its creation
         self.last_searched
             .retain(|swap_id, _| swaps.contains_key(swap_id));
@@ -170,7 +211,7 @@ impl L1PaymentSearch {
         let anchor_height = archive.get_main_height(rotxn, anchor)?;
 
         let mut start_height = None;
-        for swap in swaps.values() {
+        for SearchedSwap { swap, .. } in swaps.values() {
             let swap_start_height = match self.last_searched.get(&swap.id) {
                 Some(last_searched) => {
                     let common_ancestor = archive.last_common_main_ancestor(
@@ -485,6 +526,19 @@ mod tests {
             Ok(())
         }
 
+        /// Reserve a swap for `CLAIMER` in the sidechain tip
+        fn reserve_swap(&self, id: SwapId) -> anyhow::Result<()> {
+            let mut rwtxn = self.env.write_txn()?;
+            let height = self
+                .state
+                .try_get_height(&rwtxn)?
+                .ok_or_else(|| anyhow::anyhow!("no tip"))?;
+            let () =
+                self.state.reserve_swap(&mut rwtxn, &id, CLAIMER, height)?;
+            rwtxn.commit()?;
+            Ok(())
+        }
+
         fn swap(&self, id: SwapId) -> anyhow::Result<Swap> {
             let rotxn = self.env.read_txn()?;
             self.state
@@ -515,10 +569,17 @@ mod tests {
     }
 
     fn swap_payment(swap_id: SwapId) -> anyhow::Result<bitcoin::Transaction> {
+        swap_payment_by(swap_id, CLAIMER)
+    }
+
+    fn swap_payment_by(
+        swap_id: SwapId,
+        claimer: Address,
+    ) -> anyhow::Result<bitcoin::Transaction> {
         Ok(payment(
             &l1_recipient()?,
             L1_AMOUNT,
-            Some(payment_commitment_script(&swap_id, &CLAIMER)),
+            Some(payment_commitment_script(&swap_id, &claimer)),
         ))
     }
 
@@ -572,6 +633,44 @@ mod tests {
             let swap = fx.swap(SWAP_ID)?;
             assert_eq!(swap.state, SwapState::Pending);
             assert_eq!(swap.l2_claimer_address, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finds_the_payment_of_the_reserver() -> anyhow::Result<()> {
+        const OTHER: Address = Address([3; 20]);
+        for is_reserved_first in [true, false] {
+            let mut fx = Fixture::new()?;
+            let genesis =
+                fx.connect_l1_blocks(bitcoin::BlockHash::all_zeros(), 1, 1)?[0];
+            drop(fx.connect_l2_block(genesis)?);
+            fx.create_swap(SWAP_ID, None)?;
+            if is_reserved_first {
+                fx.reserve_swap(SWAP_ID)?;
+            }
+            let paid_by_other =
+                fx.connect_l1_block(genesis, swap_payment_by(SWAP_ID, OTHER)?)?;
+            drop(fx.connect_l2_block(paid_by_other)?);
+            assert!(!fx.search_next()?);
+            let swap = fx.swap(SWAP_ID)?;
+            if is_reserved_first {
+                assert_eq!(swap.state, SwapState::Pending);
+                assert_eq!(swap.l2_claimer_address, None);
+            } else {
+                assert_eq!(swap.state, SwapState::WaitingConfirmations(1, 2));
+                assert_eq!(swap.l2_claimer_address, Some(OTHER));
+                fx.reserve_swap(SWAP_ID)?;
+            }
+
+            let tx = swap_payment(SWAP_ID)?;
+            let paid = fx.connect_l1_block(paid_by_other, tx.clone())?;
+            drop(fx.connect_l2_block(paid)?);
+            assert!(!fx.search_next()?);
+            let swap = fx.swap(SWAP_ID)?;
+            assert_eq!(swap.state, SwapState::WaitingConfirmations(1, 2));
+            assert_eq!(swap.l1_txid.to_hex(), tx.compute_txid().to_string());
+            assert_eq!(swap.l2_claimer_address, Some(CLAIMER));
         }
         Ok(())
     }

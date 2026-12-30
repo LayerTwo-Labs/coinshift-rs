@@ -16,6 +16,29 @@ pub struct NoUtxo {
     pub outpoint: OutPoint,
 }
 
+/// Reasons to reject a `TxData::SwapAccept`
+#[derive(Debug, Error)]
+pub enum InvalidSwapAccept {
+    #[error(
+        "swap {swap_id} expires at height {swap_expires_at}, before a \
+         reservation ends at height {reservation_expires_at}"
+    )]
+    ExpiresBeforeReservation {
+        reservation_expires_at: u32,
+        swap_expires_at: u32,
+        swap_id: SwapId,
+    },
+    #[error(
+        "swap {swap_id} requires {required} L1 confirmations, but a \
+         reservation leaves time for {max}"
+    )]
+    TooManyConfirmations {
+        max: u32,
+        required: u32,
+        swap_id: SwapId,
+    },
+}
+
 /// Reasons to reject a `TxData::SwapCancel`
 #[derive(Debug, Error)]
 pub enum InvalidSwapCancel {
@@ -268,10 +291,21 @@ pub enum Error {
     SwapNotFound { swap_id: SwapId },
     #[error("SwapClaim carries no L1 payment proof")]
     MissingL1Proof,
+    #[error(
+        "swap {swap_id} is reserved for {reserved_for}, but the L1 payment \
+         commits to {claimer}"
+    )]
+    SwapClaimNotReserver {
+        claimer: Address,
+        reserved_for: Address,
+        swap_id: SwapId,
+    },
     #[error(transparent)]
     L1Proof(#[from] super::l1_proof::Error),
     #[error("Only the swap creator can cancel or delete this swap")]
     SwapNotCreator,
+    #[error(transparent)]
+    InvalidSwapAccept(#[from] InvalidSwapAccept),
     #[error(transparent)]
     InvalidSwapCancel(#[from] InvalidSwapCancel),
     #[error("Invalid transaction: {0}")]

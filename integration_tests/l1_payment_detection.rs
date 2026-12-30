@@ -1,5 +1,6 @@
-//! Test that a node with an L1 RPC config finds the L1 payment of a swap. The
-//! recipient address is not in the wallet of the L1 node.
+//! Test that a node with an L1 RPC config finds the L1 payment of a swap and
+//! claims the swap for the buyer. The recipient address is not in the wallet of
+//! the L1 node, and the address of the buyer is not in the wallet of the node.
 
 use std::time::Duration;
 
@@ -11,12 +12,11 @@ use bip300301_enforcer_integration_tests::{
 use coinshift::{
     parent_chain_rpc::RpcConfig,
     types::{
-        ParentChainType, SwapState, transaction::outpoint::DEPOSIT_MATURITY,
+        Address, OutputContent, ParentChainType, SwapState,
+        transaction::outpoint::DEPOSIT_MATURITY,
     },
 };
-use coinshift_app_rpc_api::{
-    coinshift::RpcClient as _, wallet::RpcClient as _,
-};
+use coinshift_app_rpc_api::{coinshift::RpcClient as _, node::RpcClient as _};
 use futures::{
     FutureExt as _, StreamExt as _, channel::mpsc, future::BoxFuture,
 };
@@ -29,6 +29,7 @@ use crate::{
     util::BinPaths,
 };
 
+const BUYER: Address = Address([7; 20]);
 const DEPOSIT_AMOUNT: bitcoin::Amount = bitcoin::Amount::from_sat(21_000_000);
 const DEPOSIT_FEE: bitcoin::Amount = bitcoin::Amount::from_sat(1_000_000);
 const L1_RECIPIENT: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
@@ -87,12 +88,11 @@ async fn l1_payment_detection_task(
     let () = sidechain.bmm_single(&mut enforcer_post_setup).await?;
     sleep(Duration::from_millis(500)).await;
 
-    let claimer = sidechain.rpc_client.get_new_address().await?;
     let l1_txid = pay_swap_on_l1(
         &enforcer_post_setup,
         &sidechain,
         swap_id,
-        claimer,
+        BUYER,
         L1_RECIPIENT,
         SWAP_L1_AMOUNT,
     )
@@ -125,7 +125,46 @@ async fn l1_payment_detection_task(
         sleep(Duration::from_secs(1)).await;
     };
     anyhow::ensure!(swap.l1_txid.to_hex() == l1_txid.to_string());
-    anyhow::ensure!(swap.l2_claimer_address == Some(claimer));
+    anyhow::ensure!(swap.l2_claimer_address == Some(BUYER));
+
+    const MAX_CLAIM_CHECKS: usize = 30;
+    let mut claim_checks = 0;
+    while sidechain.rpc_client.list_mempool().await?.is_empty() {
+        claim_checks += 1;
+        anyhow::ensure!(
+            claim_checks < MAX_CLAIM_CHECKS,
+            "The node did not claim the swap"
+        );
+        sleep(Duration::from_secs(1)).await;
+    }
+    let () = sidechain.bmm_single(&mut enforcer_post_setup).await?;
+    sleep(Duration::from_millis(500)).await;
+    let swap = sidechain
+        .rpc_client
+        .get_swap_status(swap_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Swap not found"))?;
+    anyhow::ensure!(
+        swap.state == SwapState::Completed,
+        "expected a completed swap, got {:?}",
+        swap.state
+    );
+    let buyer_sats: u64 = sidechain
+        .rpc_client
+        .list_utxos()
+        .await?
+        .into_iter()
+        .filter(|utxo| utxo.output.address == BUYER)
+        .map(|utxo| match utxo.output.content {
+            OutputContent::Value(value) => value.to_sat(),
+            OutputContent::SwapPending { .. }
+            | OutputContent::Withdrawal { .. } => 0,
+        })
+        .sum();
+    anyhow::ensure!(
+        buyer_sats == SWAP_L2_AMOUNT,
+        "expected {SWAP_L2_AMOUNT} sats for the buyer, got {buyer_sats}"
+    );
 
     cleanup_swapper(sidechain, enforcer_post_setup).await
 }

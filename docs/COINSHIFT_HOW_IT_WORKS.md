@@ -108,10 +108,11 @@ Coinshift is a trustless swap system for a BIP300-style sidechain that enables p
    records `l1_txid`, `l2_claimer_address` and `SwapState`. Block validation
    does not read these values.
 
-### 3. Reserving an open swap (Bob), optional
+### 3. Reserving an open swap (Bob)
 
-An open swap has no recipient fixed at creation, so Bob may reserve it
-on-chain before paying:
+An open swap has no recipient fixed at creation, so Bob must reserve it on-chain
+before he pays. Without a reservation, another address can claim the swap first,
+or Alice can cancel it, and Bob gets no refund:
 
 ```
 coinshift_app_cli accept-swap --swap-id <id>
@@ -122,19 +123,23 @@ This broadcasts `TxData::SwapAccept { swap_id, l2_claimer_address }`. Validation
 
 - the swap exists, is open (`l2_recipient == None`), and has not expired
 - it is unreserved, or its previous reservation has lapsed — first accept wins
+- the swap does not expire before the reservation lapses
+- the swap requires at most half of the reservation window in L1 confirmations
 - the transaction **spends an input owned by `l2_claimer_address`**, which
   proves the reserver controls the address they are reserving for
 
-`connect` writes the reservation to the `swap_reservations` database. It tells
-other takers that a claimer intends to pay, so that two takers do not pay for
-the same swap. It does not decide who gets the escrow. Reservations lapse after `ParentChainType::accept_expiration_blocks()`.
+`connect` writes the reservation to the `swap_reservations` database. While
+the reservation is live, Alice cannot cancel, and only a payment that commits to
+the reserver can claim. Reservations lapse after
+`ParentChainType::accept_expiration_blocks()`.
 
-### 4. Swap Claiming (Bob)
+### 4. Swap Claiming (any node)
 
-1. **Bob creates SwapClaim** (`claim_swap`) with an `L1PaymentProof` in
+1. **A node creates SwapClaim** with an `L1PaymentProof` in
    `proof_data`: the merkle block from `gettxoutproof` and the raw transaction.
-   The node gets both from the configured L1 node, or Bob gives the proof as hex
-   (`--l1-proof`). See `lib/state/l1_proof.rs`.
+   Each node with an L1 RPC config does this when the payment has sufficient
+   confirmations, so Bob can be offline. Bob can also call `claim_swap`, and give
+   the proof as hex (`--l1-proof`). See `lib/state/l1_proof.rs`.
 
 2. **Validation** (`validate_swap_claim_consensus()`) uses the same rules in the
    mempool and in a block. The anchor is `prev_main_hash` of the L2 header; the
@@ -145,6 +150,7 @@ the same swap. It does not decide who gets the escrow. Reservations lapse after 
    - the payment is in that L1 block
    - the payment gives at least `l1_amount` to `l1_recipient_address`
    - the payment commits to this `swap_id`
+   - if a reservation is live, the payment commits to the reserver
    - the full `l2_amount` reaches the L2 address that the payment commits to
    - `l2_claimer_address` in the claim, if present, is that address
 
