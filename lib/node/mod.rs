@@ -223,7 +223,7 @@ where
             state.clone(),
             mempool.clone(),
             fatal_error_tx.clone(),
-        );
+        )?;
         let (mainchain_task_handle, mainchain_task_event_rx) =
             MainchainTaskHandle::new(
                 env.clone(),
