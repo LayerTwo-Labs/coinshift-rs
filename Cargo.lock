@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift_app"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift_app_cli"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift_app_rpc_api"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift_integration_tests"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bip300301_enforcer_integration_tests",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "coinshift_types"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bincode",
