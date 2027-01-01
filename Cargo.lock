@@ -1121,7 +1121,7 @@ dependencies = [
  "bytes",
  "coinshift_types",
  "const-hex",
- "educe 0.6.0",
+ "educe 0.7.6",
  "error-fatality",
  "fallible-iterator",
  "futures",
