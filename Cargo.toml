@@ -50,7 +50,7 @@ prost = "0.14.1"
 prost-build = "0.14.1"
 prost-types = "0.14.1"
 reqwest = "0.12"
-protox = "0.9.0"
+protox = "0.10.0"
 quinn = "0.11.6"
 # needs to line up with version required by frost-core
 rand = { version = "0.10", default-features = false }
